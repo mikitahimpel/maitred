@@ -1,40 +1,62 @@
-# ~/.config/maitred/config.toml
+# ~/.config/maitred/config.toml — `maitred install` writes this file; edit it freely.
+# The daemon reads it when it starts: `maitred stop` after a change (any command starts it again).
 
-# Who owns a held lease: the nearest ancestor process with one of these names.
-# The lease ends when that process exits.
+# Who owns a held lock: the nearest ancestor process with one of these names.
+# The lock is given back when that process exits.
 owner_names = ["claude", "codex"]
 
-[admission]
-# No new slot while memory pressure is at this level or above: normal, warn, critical.
-block_at = "warn"
-# No new slot while less memory than this is available (as `memory_pressure` reports it).
-# min_free_percent = 10
+# Lock types that this file doesn't list can still be used (`maitred run gradle -- ./gradlew
+# build`), with the limits of [defaults].
+allow_unlisted = true
 
-[resources.xcodebuild]
+# Every lock type starts from these; its own table overrides any of them.
+[defaults]
+capacity = 2                 # how many may run at once
+block_at = "warn"            # no new lock while memory pressure is this high: warn, critical
+min_free_memory_gb = 2       # a new lock must leave at least this much memory available
+max_load_per_core = 1.5      # ...and keep the load average per core at or below this
+memory_gb = 1                # what one running instance is expected to take
+cpu_cores = 1
+warmup_seconds = 90          # its expected cost counts for this long, until the load shows it
+priority = 0                 # higher goes first when several types wait for the Mac's load
+# idle_release_minutes = 60  # a held lock unused this long is given back
+
+[locks.xcodebuild]
 capacity = 2
-# `maitred shims` links ~/.local/bin/xcodebuild to maitred, so every build waits its turn.
+memory_gb = 6
+cpu_cores = 6
+group = "heavy"
+# `maitred install` links ~/.local/bin/xcodebuild to maitred, so every build waits its turn.
 shims = ["xcodebuild"]
 
-[resources.ios-sim]
+[locks.ios-sim]
 capacity = 3
-plugin = "~/Developer/maitred/plugins/ios-sim"
-# A simulator nobody touched for this long is shut down and its slot freed.
+memory_gb = 3
+cpu_cores = 1
+warmup_seconds = 60
+priority = 1                 # an agent waiting to test goes before a new build
 idle_release_minutes = 45
+group = "heavy"
+plugin = "builtin:ios-sim"   # a pool of simulators named maitred-sim-<slot>
 # Shut down simulators that maitred did not hand out (a manual boot, an agent going around it).
 reconcile = false
 
-[resources.ios-sim.env]
+[locks.ios-sim.env]
 # MAITRED_SIM_DEVICE_TYPE = "iPhone 17 Pro"
 # MAITRED_SIM_KEEP = "^Apple TV"
 
-# Agents' shell commands that boot a simulator need an ios-sim lease first.
+# One limit shared by several lock types.
+[groups.heavy]
+capacity = 4
+
+# Agents' shell commands that boot a simulator need an ios-sim lock first.
 [[hook]]
 pattern = '\bsimctl\s+(boot|bootstatus|clone|create)\b|\bagent-device\s+(open|boot)\b'
-resource = "ios-sim"
+lock = "ios-sim"
 mode = "require"
 
-# Any other simulator command keeps the agent's lease from counting as idle.
+# Any other simulator command keeps the agent's lock from counting as idle.
 [[hook]]
 pattern = '\bsimctl\b|\bagent-device\b|\bxcodebuild\b.*-destination'
-resource = "ios-sim"
+lock = "ios-sim"
 mode = "touch"

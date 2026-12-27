@@ -1,5 +1,5 @@
 //! Shims: maitred linked under a command's name (`~/.local/bin/xcodebuild`) runs the real
-//! command inside a slot, so every caller waits its turn without knowing about maitred.
+//! command under a lock, so every caller waits its turn without knowing about maitred.
 
 use std::env;
 use std::ffi::OsString;
@@ -20,14 +20,14 @@ pub fn run(command: &str) -> Result<ExitCode> {
     let config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("maitred: running {command} without a slot: {error:#}");
+            eprintln!("maitred: running {command} without a lock: {error:#}");
             return Err(slot::exec(&real, &args)).context("running the command");
         }
     };
-    let Some(resource) = config.resource_for_shim(command) else {
+    let Some(lock) = config.lock_for_shim(command) else {
         return Err(slot::exec(&real, &args)).context("running the command");
     };
-    slot::run(resource, client::task_label(None), &real, &args)
+    slot::run(lock, client::task_label(None), &real, &args)
 }
 
 /// The first `command` on PATH that is not this binary.
@@ -58,10 +58,8 @@ fn is_executable(path: &Path) -> bool {
 pub fn install(config: &Config, dir: &Path) -> Result<()> {
     let me = env::current_exe()?.canonicalize()?;
     fs::create_dir_all(dir)?;
-    for resource in config.resources.values() {
-        for command in &resource.shims {
-            install_one(&me, &dir.join(command))?;
-        }
+    for command in config.all_shims() {
+        install_one(&me, &dir.join(command))?;
     }
     Ok(())
 }
@@ -82,5 +80,23 @@ fn install_one(target: &Path, link: &Path) -> Result<()> {
     }
     symlink(target, link).with_context(|| format!("linking {}", link.display()))?;
     println!("linked {} to maitred", link.display());
+    Ok(())
+}
+
+/// Removes every link in `dir` that leads to this binary, whatever command it stands for.
+pub fn remove_all(dir: &Path) -> Result<()> {
+    let me = env::current_exe()?.canonicalize()?;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let leads_here = path.canonicalize().is_ok_and(|target| target == me);
+        if is_link && leads_here {
+            fs::remove_file(&path)?;
+            println!("removed {}", path.display());
+        }
+    }
     Ok(())
 }

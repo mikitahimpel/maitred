@@ -1,6 +1,6 @@
-# The maitred binary and its plugins. The ios-sim plugin gets jq on its PATH; xcrun comes
-# from the system, as it must: it finds the selected Xcode.
-{ lib, rustPlatform, makeWrapper, jq, src }:
+# The maitred binary. Its ios-sim plugin is built in; xcrun comes from the system, as it must:
+# it finds the selected Xcode.
+{ lib, rustPlatform, src }:
 let
   manifest = lib.importTOML "${src}/Cargo.toml";
 in
@@ -9,15 +9,9 @@ rustPlatform.buildRustPackage {
   inherit (manifest.package) version;
   inherit src;
   cargoLock.lockFile = "${src}/Cargo.lock";
-  nativeBuildInputs = [ makeWrapper ];
-
-  postInstall = ''
-    install -Dm755 ${src}/plugins/ios-sim $out/share/maitred/plugins/ios-sim
-    wrapProgram $out/share/maitred/plugins/ios-sim --prefix PATH : ${lib.makeBinPath [ jq ]}
-  '';
 
   meta = {
-    description = "Seats agents' simulators and builds on a Mac by a fixed number of slots";
+    description = "Locks for agents' heavy work on a Mac, by type and by the Mac's load";
     homepage = "https://github.com/mikitahimpel/maitred";
     license = lib.licenses.mit;
     platforms = lib.platforms.darwin;

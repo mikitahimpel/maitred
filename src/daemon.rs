@@ -1,4 +1,4 @@
-//! The daemon: hands out slots of each resource in arrival order and takes them back.
+//! The daemon: hands out locks of each type in arrival order and takes them back.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -12,24 +12,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Config, Resource};
+use crate::admission::{self, Holding, Refusal, Snapshot, Waiting};
+use crate::config::{Config, Lock};
 use crate::paths;
 use crate::plugin;
 use crate::protocol::{
-    AcquireRequest, Grant, LeaseStatus, Request, ResourceStatus, Response, Status,
+    AcquireRequest, Grant, GroupStatus, LeaseStatus, LockStatus, Request, Response, Status,
+    WaiterStatus,
 };
-use crate::system;
+use crate::system::{self, Load};
 
-/// A waiting request re-checks memory pressure this often even when no slot was released.
+/// A waiting request re-checks the Mac's load this often even when no lock was released.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
-/// How often held leases are checked for an owner that exited or a lease left idle.
+/// How often held locks are checked for an owner that exited or a lock left idle.
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
 /// Plugins look for untracked instances this often; a simulator boot alone takes ~30 s.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Lease {
     id: u64,
-    resource: String,
+    lock_name: String,
+    lock: Lock,
     task: String,
     owner_pid: i32,
     hold: bool,
@@ -38,13 +41,34 @@ struct Lease {
     starting: bool,
     paused: bool,
     grant: Option<Grant>,
+    started: Instant,
     last_used: Instant,
+}
+
+impl Lease {
+    fn holding(&self) -> Holding<'_> {
+        let warmup = Duration::from_secs(self.lock.warmup_seconds);
+        Holding {
+            lock: &self.lock_name,
+            group: self.lock.group.as_deref(),
+            memory_bytes: self.lock.memory_bytes,
+            cpu_cores: self.lock.cpu_cores,
+            warming: self.started.elapsed() < warmup,
+        }
+    }
+
+    fn handle(&self) -> Option<String> {
+        self.grant.as_ref().and_then(|grant| grant.handle.clone())
+    }
 }
 
 struct Waiter {
     ticket: u64,
-    resource: String,
+    lock_name: String,
     task: String,
+    priority: i32,
+    reason: String,
+    blocked_by_load: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +76,23 @@ struct State {
     leases: Vec<Lease>,
     waiters: Vec<Waiter>,
     next_id: u64,
+}
+
+impl State {
+    fn holdings(&self) -> Vec<Holding<'_>> {
+        self.leases.iter().map(Lease::holding).collect()
+    }
+
+    fn waitings(&self) -> Vec<Waiting<'_>> {
+        let waiters = self.waiters.iter();
+        let waiting = waiters.map(|waiter| Waiting {
+            ticket: waiter.ticket,
+            lock: &waiter.lock_name,
+            priority: waiter.priority,
+            blocked_by_load: waiter.blocked_by_load,
+        });
+        waiting.collect()
+    }
 }
 
 struct Shared {
@@ -122,18 +163,12 @@ fn handle_connection(stream: UnixStream, shared: &Shared) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let response = match request {
         Request::Acquire(request) => return acquire(stream, shared, request),
-        Request::Release {
-            resource,
-            owner_pid,
-        } => {
-            let released = release_owned(shared, &resource, owner_pid);
+        Request::Release { lock, owner_pid } => {
+            let released = release_owned(shared, &lock, owner_pid);
             Response::Released { released }
         }
-        Request::Touch {
-            resource,
-            owner_pid,
-        } => {
-            let holds = touch(shared, &resource, owner_pid).is_some();
+        Request::Touch { lock, owner_pid } => {
+            let holds = touch(shared, &lock, owner_pid).is_some();
             Response::Touched { holds }
         }
         Request::Status => Response::Status {
@@ -165,20 +200,20 @@ fn send(writer: &mut UnixStream, response: &Response) -> Result<()> {
 
 fn acquire(stream: UnixStream, shared: &Shared, request: AcquireRequest) -> Result<()> {
     let mut writer = stream.try_clone()?;
-    let Some(resource) = shared.config.resources.get(&request.resource) else {
-        let message = format!("no resource named {}", request.resource);
+    let Some(lock) = shared.config.lock(&request.lock) else {
+        let message = format!("no lock type named {} in the config", request.lock);
         return send(&mut writer, &Response::Error { message });
     };
     if request.hold
-        && let Some(grant) = touch(shared, &request.resource, request.owner_pid)
+        && let Some(grant) = touch(shared, &request.lock, request.owner_pid)
     {
         return send(&mut writer, &Response::Granted { grant });
     }
-    let ticket = enqueue(shared, &request);
-    let Some((lease_id, slot)) = wait_for_turn(shared, &stream, ticket, &request, resource)? else {
+    let ticket = enqueue(shared, &request, &lock);
+    let Some((lease_id, slot)) = wait_for_turn(shared, &stream, ticket, &request, &lock)? else {
         return Ok(());
     };
-    let grant = match start_lease(shared, lease_id, slot, &request, resource) {
+    let grant = match start_lease(shared, lease_id, slot, &request, &lock) {
         Ok(grant) => grant,
         Err(error) => {
             let message = format!("{error:#}");
@@ -193,44 +228,44 @@ fn acquire(stream: UnixStream, shared: &Shared, request: AcquireRequest) -> Resu
     Ok(())
 }
 
-fn enqueue(shared: &Shared, request: &AcquireRequest) -> u64 {
+fn enqueue(shared: &Shared, request: &AcquireRequest, lock: &Lock) -> u64 {
     let mut state = shared.lock();
     state.next_id += 1;
     let ticket = state.next_id;
-    let waiter = Waiter {
+    state.waiters.push(Waiter {
         ticket,
-        resource: request.resource.clone(),
+        lock_name: request.lock.clone(),
         task: request.task.clone(),
-    };
-    state.waiters.push(waiter);
+        priority: lock.priority,
+        reason: String::new(),
+        blocked_by_load: false,
+    });
     ticket
 }
 
-/// Blocks until this ticket may take a slot, and reserves it. `None` if the client left.
+/// Blocks until this ticket may take its lock, and reserves it. `None` if the client left.
 fn wait_for_turn(
     shared: &Shared,
     stream: &UnixStream,
     ticket: u64,
     request: &AcquireRequest,
-    resource: &Resource,
+    lock: &Lock,
 ) -> Result<Option<(u64, u32)>> {
     let mut writer = stream.try_clone()?;
-    let mut last_reason = String::new();
     let mut state = shared.lock();
     loop {
-        let refusal = refusal_reason(shared, &state, ticket, &request.resource, resource);
-        let Some(reason) = refusal else {
-            return Ok(Some(reserve(&mut state, ticket, request)));
+        let Some(refusal) = check(shared, &state, ticket, &request.lock, lock) else {
+            return Ok(Some(reserve(&mut state, ticket, request, lock)));
         };
-        let client_left = if reason != last_reason {
+        let changed = note_refusal(&mut state, ticket, &refusal);
+        if changed {
+            // Another waiter may have been yielding to this one only while it waited on load.
+            shared.changed.notify_all();
+        }
+        let client_left = if changed {
             drop(state);
-            let sent = send(
-                &mut writer,
-                &Response::Waiting {
-                    reason: reason.clone(),
-                },
-            );
-            last_reason = reason;
+            let reason = refusal.reason().to_string();
+            let sent = send(&mut writer, &Response::Waiting { reason });
             state = shared.lock();
             sent.is_err()
         } else {
@@ -246,60 +281,42 @@ fn wait_for_turn(
     }
 }
 
-/// Why this ticket cannot take a slot now, or `None` when it can.
-fn refusal_reason(
-    shared: &Shared,
-    state: &State,
-    ticket: u64,
-    name: &str,
-    resource: &Resource,
-) -> Option<String> {
-    let ahead = state
+fn check(shared: &Shared, state: &State, ticket: u64, name: &str, lock: &Lock) -> Option<Refusal> {
+    let holdings = state.holdings();
+    let waiters = state.waitings();
+    let snapshot = Snapshot {
+        holdings: &holdings,
+        waiters: &waiters,
+        groups: &shared.config.groups,
+        load: Load::measure(),
+    };
+    admission::refusal(&snapshot, ticket, name, lock)
+}
+
+/// Records why the waiter waits; true when the reason changed.
+fn note_refusal(state: &mut State, ticket: u64, refusal: &Refusal) -> bool {
+    let Some(waiter) = state
         .waiters
-        .iter()
-        .filter(|w| w.resource == name && w.ticket < ticket)
-        .count();
-    if ahead > 0 {
-        return Some(format!("{ahead} ahead in the queue for {name}"));
-    }
-    let holders: Vec<&str> = state
-        .leases
-        .iter()
-        .filter(|l| l.resource == name)
-        .map(|l| l.task.as_str())
-        .collect();
-    if holders.len() as u32 >= resource.capacity {
-        let capacity = resource.capacity;
-        return Some(format!(
-            "all {capacity} {name} slots in use by {}",
-            holders.join(", ")
-        ));
-    }
-    memory_refusal(shared)
+        .iter_mut()
+        .find(|waiter| waiter.ticket == ticket)
+    else {
+        return false;
+    };
+    let reason = refusal.reason();
+    let changed = waiter.reason != reason;
+    waiter.reason = reason.to_string();
+    waiter.blocked_by_load = refusal.is_load();
+    changed
 }
 
-fn memory_refusal(shared: &Shared) -> Option<String> {
-    let admission = &shared.config.admission;
-    if let Some(pressure) = system::memory_pressure()
-        && pressure >= admission.block_at
-    {
-        return Some(format!("memory pressure is {}", pressure.name()));
-    }
-    if let Some(minimum) = admission.min_free_percent
-        && let Some(free) = system::free_memory_percent()
-        && free < minimum
-    {
-        return Some(format!("only {free}% of memory is free, below {minimum}%"));
-    }
-    None
-}
-
-fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest) -> (u64, u32) {
-    let slot = lowest_free_slot(state, &request.resource);
+fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest, lock: &Lock) -> (u64, u32) {
+    let slot = lowest_free_slot(state, &request.lock);
     state.waiters.retain(|waiter| waiter.ticket != ticket);
+    let now = Instant::now();
     state.leases.push(Lease {
         id: ticket,
-        resource: request.resource.clone(),
+        lock_name: request.lock.clone(),
+        lock: lock.clone(),
         task: request.task.clone(),
         owner_pid: request.owner_pid,
         hold: request.hold,
@@ -307,28 +324,29 @@ fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest) -> (u64, u3
         starting: true,
         paused: false,
         grant: None,
-        last_used: Instant::now(),
+        started: now,
+        last_used: now,
     });
     (ticket, slot)
 }
 
-fn lowest_free_slot(state: &State, resource: &str) -> u32 {
+fn lowest_free_slot(state: &State, lock_name: &str) -> u32 {
     let used: Vec<u32> = state
         .leases
         .iter()
-        .filter(|l| l.resource == resource)
+        .filter(|l| l.lock_name == lock_name)
         .map(|l| l.slot)
         .collect();
     (1..).find(|slot| !used.contains(slot)).unwrap_or(1)
 }
 
-/// Runs the plugin, if any, outside the lock: starting a simulator takes a while.
+/// Runs the plugin, if any, outside the mutex: starting a simulator takes a while.
 fn start_lease(
     shared: &Shared,
     lease_id: u64,
     slot: u32,
     request: &AcquireRequest,
-    resource: &Resource,
+    lock: &Lock,
 ) -> Result<Grant> {
     let mut grant = Grant {
         lease_id,
@@ -341,9 +359,9 @@ fn start_lease(
         .env
         .insert("MAITRED_LEASE".into(), lease_id.to_string());
     grant.env.insert("MAITRED_SLOT".into(), slot.to_string());
-    if let Some(path) = &resource.plugin {
-        let env = plugin_env(resource, &request.resource, &request.task, slot);
-        match plugin::acquire(path, &env) {
+    if let Some(plugin_ref) = &lock.plugin {
+        let env = plugin_env(lock, &request.lock, &request.task, slot);
+        match plugin::acquire(plugin_ref, &env) {
             Ok(acquired) => {
                 grant.handle = acquired.handle;
                 grant.env.extend(acquired.env);
@@ -351,7 +369,7 @@ fn start_lease(
             }
             Err(error) => {
                 remove_lease(shared, lease_id);
-                return Err(error.context(format!("starting {}", request.resource)));
+                return Err(error.context(format!("starting {}", request.lock)));
             }
         }
     }
@@ -360,16 +378,13 @@ fn start_lease(
         lease.starting = false;
         lease.grant = Some(grant.clone());
     }
-    eprintln!(
-        "maitred: {} slot {slot} to {}",
-        request.resource, request.task
-    );
+    eprintln!("maitred: {} slot {slot} to {}", request.lock, request.task);
     Ok(grant)
 }
 
-fn plugin_env(resource: &Resource, name: &str, task: &str, slot: u32) -> BTreeMap<String, String> {
-    let mut env = resource.env.clone();
-    env.insert("MAITRED_RESOURCE".into(), name.into());
+fn plugin_env(lock: &Lock, name: &str, task: &str, slot: u32) -> BTreeMap<String, String> {
+    let mut env = lock.env.clone();
+    env.insert("MAITRED_LOCK".into(), name.into());
     env.insert("MAITRED_TASK".into(), task.into());
     env.insert("MAITRED_SLOT".into(), slot.to_string());
     env
@@ -399,22 +414,21 @@ fn wait_for_disconnect(stream: &UnixStream) {
     }
 }
 
-/// Marks the owner's held lease of `resource` as used and returns its grant.
-fn touch(shared: &Shared, resource: &str, owner_pid: i32) -> Option<Grant> {
+/// Marks the owner's held lock of type `lock_name` as used and returns its grant.
+fn touch(shared: &Shared, lock_name: &str, owner_pid: i32) -> Option<Grant> {
     let mut state = shared.lock();
     let mut leases = state.leases.iter_mut();
-    let lease = leases.find(|l| l.resource == resource && l.owner_pid == owner_pid && l.hold)?;
+    let lease = leases.find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid && l.hold)?;
     lease.last_used = Instant::now();
     lease.grant.clone()
 }
 
-fn release_owned(shared: &Shared, resource: &str, owner_pid: i32) -> bool {
+fn release_owned(shared: &Shared, lock_name: &str, owner_pid: i32) -> bool {
     let lease_id = {
         let state = shared.lock();
         let mut leases = state.leases.iter();
-        leases
-            .find(|l| l.resource == resource && l.owner_pid == owner_pid)
-            .map(|l| l.id)
+        let lease = leases.find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid);
+        lease.map(|lease| lease.id)
     };
     match lease_id {
         Some(id) => release_lease(shared, id, "released"),
@@ -434,65 +448,103 @@ fn release_lease(shared: &Shared, lease_id: u64, why: &str) -> bool {
     let Some(lease) = remove_lease(shared, lease_id) else {
         return false;
     };
-    stop_instance(shared, &lease);
-    eprintln!(
-        "maitred: {} slot {} from {}: {why}",
-        lease.resource, lease.slot, lease.task
-    );
+    stop_instance(&lease);
+    log_release(&lease, why);
     true
 }
 
-fn stop_instance(shared: &Shared, lease: &Lease) {
-    let Some(resource) = shared.config.resources.get(&lease.resource) else {
+fn log_release(lease: &Lease, why: &str) {
+    eprintln!(
+        "maitred: {} slot {} from {}: {why}",
+        lease.lock_name, lease.slot, lease.task
+    );
+}
+
+fn stop_instance(lease: &Lease) {
+    let Some(plugin_ref) = &lease.lock.plugin else {
         return;
     };
-    let Some(path) = &resource.plugin else { return };
-    let handle = lease.grant.as_ref().and_then(|grant| grant.handle.clone());
-    let mut env = plugin_env(resource, &lease.resource, &lease.task, lease.slot);
-    env.insert("MAITRED_HANDLE".into(), handle.unwrap_or_default());
-    if let Err(error) = plugin::release(path, &env) {
+    let mut env = plugin_env(&lease.lock, &lease.lock_name, &lease.task, lease.slot);
+    env.insert("MAITRED_HANDLE".into(), lease.handle().unwrap_or_default());
+    if let Err(error) = plugin::release(plugin_ref, &env) {
         eprintln!("maitred: {error:#}");
     }
 }
 
 fn status(shared: &Shared) -> Status {
     let state = shared.lock();
-    let resources = shared
-        .config
-        .resources
-        .iter()
-        .map(|(name, resource)| ResourceStatus {
-            name: name.clone(),
-            capacity: resource.capacity,
-            in_use: state.leases.iter().filter(|l| l.resource == *name).count() as u32,
-            waiting: state
-                .waiters
-                .iter()
-                .filter(|w| w.resource == *name)
-                .map(|w| w.task.clone())
-                .collect(),
+    let load = Load::measure();
+    let (reserved_bytes, reserved_cores) = admission::reserved(&state.holdings());
+    Status {
+        pressure: load.pressure.map(|pressure| pressure.name().to_string()),
+        available_memory_gb: load.available_bytes.map(admission::gigabytes),
+        load_per_core: load.load_average.map(|average| average / load.cores),
+        reserved_memory_gb: admission::gigabytes(reserved_bytes),
+        reserved_cores,
+        locks: lock_statuses(shared, &state),
+        groups: group_statuses(shared, &state),
+        leases: state.leases.iter().map(lease_status).collect(),
+    }
+}
+
+/// Every configured lock type, and any other type that is in use or waited for.
+fn lock_statuses(shared: &Shared, state: &State) -> Vec<LockStatus> {
+    let mut names: Vec<String> = shared.config.locks.keys().cloned().collect();
+    let active = state.leases.iter().map(|l| &l.lock_name);
+    let waited = state.waiters.iter().map(|w| &w.lock_name);
+    names.extend(active.chain(waited).cloned());
+    names.sort();
+    names.dedup();
+    let statuses = names.into_iter().filter_map(|name| {
+        let lock = shared.config.lock(&name)?;
+        let in_use = state.leases.iter().filter(|l| l.lock_name == name).count() as u32;
+        let waiters = state.waiters.iter().filter(|w| w.lock_name == name);
+        let waiting = waiters.map(|w| WaiterStatus {
+            task: w.task.clone(),
+            reason: w.reason.clone(),
         });
-    let leases = state.leases.iter().map(|lease| LeaseStatus {
+        Some(LockStatus {
+            capacity: lock.capacity,
+            in_use,
+            waiting: waiting.collect(),
+            name,
+        })
+    });
+    statuses.collect()
+}
+
+fn group_statuses(shared: &Shared, state: &State) -> Vec<GroupStatus> {
+    let groups = shared.config.groups.iter();
+    let statuses = groups.map(|(name, group)| {
+        let members = state
+            .leases
+            .iter()
+            .filter(|l| l.lock.group.as_ref() == Some(name));
+        GroupStatus {
+            name: name.clone(),
+            capacity: group.capacity,
+            in_use: members.count() as u32,
+        }
+    });
+    statuses.collect()
+}
+
+fn lease_status(lease: &Lease) -> LeaseStatus {
+    LeaseStatus {
         id: lease.id,
-        resource: lease.resource.clone(),
+        lock: lease.lock_name.clone(),
         task: lease.task.clone(),
         owner_pid: lease.owner_pid,
         slot: lease.slot,
-        handle: lease.grant.as_ref().and_then(|grant| grant.handle.clone()),
+        handle: lease.handle(),
         hold: lease.hold,
         paused: lease.paused,
         starting: lease.starting,
         idle_seconds: lease.last_used.elapsed().as_secs(),
-    });
-    Status {
-        pressure: system::memory_pressure().map(|p| p.name().to_string()),
-        free_memory_percent: system::free_memory_percent(),
-        resources: resources.collect(),
-        leases: leases.collect(),
     }
 }
 
-/// Stops or continues every process of a task: the owners of its leases and their children.
+/// Stops or continues every process of a task: the owners of its locks and their children.
 fn signal_task(shared: &Shared, target: &str, signal: i32) -> Response {
     let paused = signal == libc::SIGSTOP;
     let mut owners: Vec<i32> = Vec::new();
@@ -515,7 +567,7 @@ fn signal_task(shared: &Shared, target: &str, signal: i32) -> Response {
     }
     if owners.is_empty() {
         return Response::Error {
-            message: format!("no lease belongs to {target}"),
+            message: format!("no lock belongs to {target}"),
         };
     }
     owners.sort_unstable();
@@ -541,36 +593,31 @@ fn spawn_reaper(shared: Arc<Shared>) {
         loop {
             thread::sleep(REAP_INTERVAL);
             for (lease, why) in take_expired(&shared) {
-                stop_instance(&shared, &lease);
-                eprintln!(
-                    "maitred: {} slot {} from {}: {why}",
-                    lease.resource, lease.slot, lease.task
-                );
+                stop_instance(&lease);
+                log_release(&lease, why);
             }
             reconcile_due(&shared, &mut last_reconcile);
+            // Waiters re-check on their own timer too; this wakes them after a release.
+            shared.changed.notify_all();
         }
     });
 }
 
-/// Removes held leases whose owner exited or that sat unused past the resource's limit.
+/// Removes held locks whose owner exited or that sat unused past their type's limit.
 fn take_expired(shared: &Shared) -> Vec<(Lease, &'static str)> {
     let mut state = shared.lock();
     let mut expired = Vec::new();
     let mut index = 0;
     while index < state.leases.len() {
-        let why = expiry_reason(shared, &state.leases[index]);
-        match why {
+        match expiry_reason(&state.leases[index]) {
             Some(why) => expired.push((state.leases.remove(index), why)),
             None => index += 1,
         }
     }
-    if !expired.is_empty() {
-        shared.changed.notify_all();
-    }
     expired
 }
 
-fn expiry_reason(shared: &Shared, lease: &Lease) -> Option<&'static str> {
+fn expiry_reason(lease: &Lease) -> Option<&'static str> {
     if !lease.hold || lease.starting {
         return None;
     }
@@ -580,17 +627,16 @@ fn expiry_reason(shared: &Shared, lease: &Lease) -> Option<&'static str> {
     if lease.paused {
         return None;
     }
-    let resource = shared.config.resources.get(&lease.resource)?;
-    let limit = Duration::from_secs(resource.idle_release_minutes? * 60);
+    let limit = Duration::from_secs(lease.lock.idle_release_minutes? * 60);
     (lease.last_used.elapsed() > limit).then_some("idle")
 }
 
 fn reconcile_due(shared: &Shared, last_reconcile: &mut HashMap<String, Instant>) {
-    for (name, resource) in &shared.config.resources {
-        let Some(path) = &resource.plugin else {
+    for (name, lock) in &shared.config.locks {
+        let Some(plugin_ref) = &lock.plugin else {
             continue;
         };
-        if !resource.reconcile {
+        if !lock.reconcile {
             continue;
         }
         let due = last_reconcile
@@ -604,28 +650,24 @@ fn reconcile_due(shared: &Shared, last_reconcile: &mut HashMap<String, Instant>)
             continue;
         };
         last_reconcile.insert(name.clone(), Instant::now());
-        let mut env = resource.env.clone();
-        env.insert("MAITRED_RESOURCE".into(), name.clone());
+        let mut env = lock.env.clone();
+        env.insert("MAITRED_LOCK".into(), name.clone());
         env.insert("MAITRED_HANDLES".into(), handles.join("\n"));
-        if let Err(error) = plugin::reconcile(path, &env) {
+        if let Err(error) = plugin::reconcile(plugin_ref, &env) {
             eprintln!("maitred: {error:#}");
         }
     }
 }
 
-fn settled_handles(shared: &Shared, resource: &str) -> Option<Vec<String>> {
+fn settled_handles(shared: &Shared, lock_name: &str) -> Option<Vec<String>> {
     let state = shared.lock();
     let leases: Vec<&Lease> = state
         .leases
         .iter()
-        .filter(|l| l.resource == resource)
+        .filter(|l| l.lock_name == lock_name)
         .collect();
     if leases.iter().any(|lease| lease.starting) {
         return None;
     }
-    let handles = leases
-        .iter()
-        .filter_map(|l| l.grant.as_ref()?.handle.clone())
-        .collect();
-    Some(handles)
+    Some(leases.iter().filter_map(|lease| lease.handle()).collect())
 }

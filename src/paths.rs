@@ -29,6 +29,15 @@ pub fn log_path() -> PathBuf {
     state_dir().join("maitred.log")
 }
 
+/// Where install.sh puts the binary and `maitred install` puts the shims.
+pub fn bin_dir() -> PathBuf {
+    home().join(".local/bin")
+}
+
+pub fn claude_settings_path() -> PathBuf {
+    home().join(".claude/settings.json")
+}
+
 pub fn config_path() -> PathBuf {
     match env::var_os("MAITRED_CONFIG") {
         Some(path) => PathBuf::from(path),

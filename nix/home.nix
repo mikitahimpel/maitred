@@ -6,7 +6,7 @@ let
   cfg = config.maitred;
   toml = pkgs.formats.toml { };
   package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  shims = lib.concatMap (resource: resource.shims or [ ]) (lib.attrValues cfg.settings.resources);
+  shims = lib.concatMap (lock: lock.shims or [ ]) (lib.attrValues cfg.settings.locks);
   configFile = toml.generate "maitred.toml" cfg.settings;
   shimLink = command: lib.nameValuePair ".local/bin/${command}" {
     source = lib.getExe package;
@@ -14,7 +14,7 @@ let
 in
 {
   options.maitred = {
-    enable = lib.mkEnableOption "maitred, slots for agents' simulators and builds";
+    enable = lib.mkEnableOption "maitred, locks for agents' simulators and builds";
     settings = lib.mkOption {
       type = toml.type;
       default = { };
@@ -23,27 +23,37 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # The same defaults as config.example.toml; each one can be overridden.
     maitred.settings = {
-      admission.block_at = lib.mkDefault "warn";
-      resources.xcodebuild = {
+      defaults.block_at = lib.mkDefault "warn";
+      locks.xcodebuild = {
         capacity = lib.mkDefault 2;
+        memory_gb = lib.mkDefault 6;
+        cpu_cores = lib.mkDefault 6;
+        group = lib.mkDefault "heavy";
         shims = lib.mkDefault [ "xcodebuild" ];
       };
-      resources.ios-sim = {
+      locks.ios-sim = {
         capacity = lib.mkDefault 3;
-        plugin = lib.mkDefault "${package}/share/maitred/plugins/ios-sim";
+        memory_gb = lib.mkDefault 3;
+        cpu_cores = lib.mkDefault 1;
+        warmup_seconds = lib.mkDefault 60;
+        priority = lib.mkDefault 1;
         idle_release_minutes = lib.mkDefault 45;
+        group = lib.mkDefault "heavy";
+        plugin = lib.mkDefault "builtin:ios-sim";
         reconcile = lib.mkDefault false;
       };
+      groups.heavy.capacity = lib.mkDefault 4;
       hook = lib.mkDefault [
         {
           pattern = ''\bsimctl\s+(boot|bootstatus|clone|create)\b|\bagent-device\s+(open|boot)\b'';
-          resource = "ios-sim";
+          lock = "ios-sim";
           mode = "require";
         }
         {
           pattern = ''\bsimctl\b|\bagent-device\b|\bxcodebuild\b.*-destination'';
-          resource = "ios-sim";
+          lock = "ios-sim";
           mode = "touch";
         }
       ];

@@ -1,4 +1,4 @@
-//! Running one command inside a slot: wait for it, run, give it back when the command exits.
+//! Running one command under a lock: wait for it, run, give it back when the command exits.
 
 use std::env;
 use std::ffi::OsString;
@@ -11,24 +11,24 @@ use anyhow::{Context, Result};
 use crate::client;
 use crate::protocol::AcquireRequest;
 
-/// Resources the current process already holds, so a nested call does not wait on itself.
+/// Lock types the current process already holds, so a nested call does not wait on itself.
 const HOLDING_VAR: &str = "MAITRED_HOLDING";
 
-pub fn run(resource: &str, task: String, program: &Path, args: &[OsString]) -> Result<ExitCode> {
-    if already_holding(resource) {
+pub fn run(lock: &str, task: String, program: &Path, args: &[OsString]) -> Result<ExitCode> {
+    if already_holding(lock) {
         return Err(exec(program, args)).context("running the command");
     }
     let stream = match client::connect() {
         Ok(stream) => stream,
         Err(error) => {
             // maitred must never be the reason work stops.
-            eprintln!("maitred: running without a slot: {error:#}");
+            eprintln!("maitred: running without a lock: {error:#}");
             return Err(exec(program, args)).context("running the command");
         }
     };
     let owner_pid = std::process::id() as i32;
     let request = AcquireRequest {
-        resource: resource.into(),
+        lock: lock.into(),
         task,
         owner_pid,
         hold: false,
@@ -37,22 +37,22 @@ pub fn run(resource: &str, task: String, program: &Path, args: &[OsString]) -> R
     let status = Command::new(program)
         .args(args)
         .envs(&grant.env)
-        .env(HOLDING_VAR, holding_with(resource))
+        .env(HOLDING_VAR, holding_with(lock))
         .status()
         .with_context(|| format!("running {}", program.display()));
     drop(stream);
     Ok(exit_code(status?))
 }
 
-fn already_holding(resource: &str) -> bool {
+fn already_holding(lock: &str) -> bool {
     let holding = env::var(HOLDING_VAR).unwrap_or_default();
-    holding.split(',').any(|held| held == resource)
+    holding.split(',').any(|held| held == lock)
 }
 
-fn holding_with(resource: &str) -> String {
+fn holding_with(lock: &str) -> String {
     match env::var(HOLDING_VAR) {
-        Ok(holding) if !holding.is_empty() => format!("{holding},{resource}"),
-        _ => resource.to_string(),
+        Ok(holding) if !holding.is_empty() => format!("{holding},{lock}"),
+        _ => lock.to_string(),
     }
 }
 

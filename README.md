@@ -1,93 +1,133 @@
 # maitred
 
-Seats agents' heavy work on one Mac. Each resource (iOS simulators, Xcode builds, anything a
-plugin can start and stop) has a fixed number of slots. Work waits in line for a slot, and no new
-slot is handed out while memory runs short. macOS has no cgroups, so maitred limits how many
-things run at once rather than how much memory each one takes.
+Locks for agents' heavy work on one Mac. Each type of work (Xcode builds, iOS simulators,
+Gradle, anything) has a lock: it runs only as many at once as the lock allows, and only while
+the Mac has the memory and CPU to spare. The rest waits in line. macOS has no cgroups, so
+maitred decides what may start rather than capping what is already running.
 
 ```
 $ maitred status
-memory: pressure normal, 41% free
+memory: pressure normal, 21.4 GB available
+cpu: load 0.82 per core
+held for work just started: 6.0 GB, 6.0 cores
 
-RESOURCE          IN USE  WAITING
-ios-sim              3/3  checkout-flow
-xcodebuild           2/2  onboarding, settings-sheet
-
-RESOURCE       TASK                       OWNER  SLOT   IDLE  STATE     HANDLE
-ios-sim        tab-bar                    28364     1     3m  held      78E0…
-xcodebuild     loading-state               3758     1     0m  running
+LOCK              IN USE  WAITING
+ios-sim              2/3
+xcodebuild           2/2
+                          onboarding: all 2 xcodebuild locks are taken
+heavy                4/4  (group)
 ```
 
-## How work gets a slot
+## Install
 
-- **Shims.** `maitred shims` links `~/.local/bin/xcodebuild` to maitred. Every `xcodebuild` then
-  waits for a slot, runs, and frees the slot when it exits. Callers don't need to know about maitred.
-- **`maitred run <resource> -- <command>`.** The same for any command, explicitly.
-- **`maitred acquire <resource>`.** A slot held across many commands, such as a simulator for a
-  whole task. It is freed by `maitred release <resource>`, when the agent process exits, or after
-  `idle_release_minutes` without use.
-- **The Claude Code hook.** `maitred hook` refuses a shell command that boots a simulator
-  unless the agent holds an `ios-sim` slot, and tells the agent to run `maitred acquire ios-sim`.
-  Other simulator commands mark the slot as used.
+```sh
+curl -fsSL https://raw.githubusercontent.com/mikitahimpel/maitred/main/install.sh | sh
+```
 
-A held slot belongs to the nearest ancestor process named in `owner_names` (the agent), or else
-to the terminal session.
+This puts `maitred` in `~/.local/bin` and runs `maitred install`, which:
 
-When the daemon cannot be reached, commands run as if maitred were not there: it must never
-be the reason work stops.
+- writes `~/.config/maitred/config.toml` (kept if it exists),
+- runs the daemon as a launchd agent,
+- links `~/.local/bin/xcodebuild` to maitred, so every build takes the `xcodebuild` lock,
+- adds a PreToolUse hook to `~/.claude/settings.json`.
 
-## Pausing
+`--no-launchd`, `--no-shims` and `--no-hook` leave a part out
+(`curl … | sh -s -- --no-hook`).
 
-`maitred pause <task>` stops (SIGSTOP) the processes of a task's slots, and `maitred resume <task>`
-continues them. Paused slots don't count as idle.
+To remove all of it, the binary included:
 
-## Plugins
+```sh
+maitred uninstall           # --purge also deletes the config, the log and the simulator pool
+```
 
-A resource with a `plugin` starts and stops real instances. The plugin is any executable:
-
-| Call | Environment | Does |
-|---|---|---|
-| `acquire` | `MAITRED_SLOT`, `MAITRED_TASK`, the resource's `env` | Starts the slot's instance and prints `{"handle", "env", "message"}` as JSON |
-| `release` | `MAITRED_HANDLE` | Stops that instance |
-| `reconcile` | `MAITRED_HANDLES`, one per line | Stops instances maitred did not hand out (only with `reconcile = true`) |
-
-The plugin's stdout must hold only that JSON. Send everything else to stderr, which goes to the
-daemon's log.
-
-`plugins/ios-sim` keeps a pool of simulators named `maitred-sim-<slot>`, so tasks reuse them
-instead of cloning a new one each time.
-
-## Setup
-
-With Nix and home-manager, take this flake as an input and turn on its module:
+With Nix and home-manager, use this flake's module instead; it does the same except the
+hook, which goes in your Claude Code settings:
 
 ```nix
 imports = [ inputs.maitred.homeManagerModules.default ];
 maitred.enable = true;
-maitred.settings.resources.ios-sim.capacity = 4;   # any key of config.example.toml
+maitred.settings.locks.ios-sim.capacity = 4;   # any key of config.example.toml
 ```
 
-It installs the command, writes the config, links the shims and runs the daemon as a launchd
-agent. Without Nix:
+## Lock types
 
-```sh
-cargo build --release
-mkdir -p ~/.config/maitred && cp config.example.toml ~/.config/maitred/config.toml
-maitred shims
+Every key is in [config.example.toml](config.example.toml), which is also the default config.
+
+```toml
+[defaults]                 # every lock type starts from these
+capacity = 2               # how many may run at once
+block_at = "warn"          # no new lock at this memory pressure or above
+min_free_memory_gb = 2     # a new lock must leave this much memory available
+max_load_per_core = 1.5    # ...and keep the load average per core at or below this
+memory_gb = 1              # what one instance is expected to take
+cpu_cores = 1
+warmup_seconds = 90        # how long that expected cost counts, until the load shows it
+priority = 0               # higher goes first when several types wait for the Mac's load
+
+[locks.xcodebuild]
+capacity = 2
+memory_gb = 6
+cpu_cores = 6
+group = "heavy"
+shims = ["xcodebuild"]
+
+[groups.heavy]             # one limit across several lock types
+capacity = 4
 ```
 
-In `~/.claude/settings.json`:
+A request for a lock is granted when, in this order:
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "maitred hook" }] }
-    ]
-  }
-}
-```
+1. no earlier request for the same lock is waiting,
+2. the lock and its group have a free place,
+3. no request of a higher priority is waiting for the Mac's load,
+4. memory pressure is below `block_at`,
+5. the memory available, minus what work started in the last `warmup_seconds` is expected to
+   take, minus this lock's `memory_gb`, is at least `min_free_memory_gb`,
+6. the load average plus the cores of recently started work plus this lock's `cpu_cores`,
+   per core, is at most `max_load_per_core`.
 
-Any command starts the daemon when it is not running. `maitred stop` stops it, and it then
-forgets its slots, so restart it only when nothing is held. Files: `~/.config/maitred/config.toml`,
-and the socket, lock and log in `~/Library/Application Support/maitred/`.
+Step 5 and 6 count recent work because the load average needs a minute to show a new build:
+without it, five builds would start at once on an idle Mac. When nothing of maitred's runs,
+a lock's own cost is left out, so one big job never waits forever on its own estimate.
+
+A lock type the config doesn't list works too, with the limits of `[defaults]`
+(`allow_unlisted = false` turns that off).
+
+## Taking a lock
+
+- **Shims.** A command listed in a lock's `shims` and linked to maitred takes that lock
+  whenever it runs. Callers don't need to know about maitred.
+- **`maitred run <lock> -- <command>`.** The same for any command.
+- **`maitred acquire <lock>`.** A lock held across many commands, such as a simulator for a
+  whole task. It goes back on `maitred release <lock>`, when the agent process exits, or after
+  `idle_release_minutes` without use.
+- **The Claude Code hook.** Refuses a shell command that matches a `require` rule unless the
+  agent holds that lock, and tells the agent to run `maitred acquire`. `touch` rules mark the
+  lock as used.
+
+A held lock belongs to the nearest ancestor process named in `owner_names` (the agent), or
+else to the terminal session. When the daemon cannot be reached, commands run as if maitred
+were not there: it must never be the reason work stops.
+
+`maitred pause <task>` stops (SIGSTOP) the processes of a task's locks and `maitred resume
+<task>` continues them.
+
+## Plugins
+
+A lock with a `plugin` starts and stops a real instance for each place. `builtin:ios-sim`
+keeps a pool of simulators named `maitred-sim-<slot>`, so tasks reuse them instead of cloning
+one each. Any executable works as a plugin:
+
+| Call | Environment | Does |
+|---|---|---|
+| `acquire` | `MAITRED_SLOT`, `MAITRED_TASK`, the lock's `env` | Starts the slot's instance and prints `{"handle", "env", "message"}` as JSON |
+| `release` | `MAITRED_HANDLE` | Stops that instance |
+| `reconcile` | `MAITRED_HANDLES`, one per line | Stops instances maitred did not hand out (with `reconcile = true`) |
+
+Its stdout must hold only that JSON; everything else goes to stderr, which lands in the log.
+
+## Files
+
+- `~/.config/maitred/config.toml`: the config. The daemon reads it when it starts; after a
+  change, `maitred stop` (launchd starts it again). Held locks are forgotten on a restart.
+- `~/Library/Application Support/maitred/`: the socket, the lock file and `maitred.log`.

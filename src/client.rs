@@ -89,7 +89,7 @@ pub fn acquire(mut stream: UnixStream, request: AcquireRequest) -> Result<(Grant
     loop {
         match read_response(&mut reader)? {
             Response::Waiting { reason } => {
-                eprintln!("maitred: waiting for {}: {reason}", request.resource);
+                eprintln!("maitred: waiting for {}: {reason}", request.lock);
             }
             Response::Granted { grant } => return Ok((grant, reader.into_inner())),
             Response::Error { message } => bail!(message),
@@ -98,7 +98,18 @@ pub fn acquire(mut stream: UnixStream, request: AcquireRequest) -> Result<(Grant
     }
 }
 
-/// The process whose life a held lease follows: the agent, or else this terminal session.
+/// Asks a running daemon to exit; does nothing when none runs.
+pub fn stop_daemon() -> Result<()> {
+    let Ok(mut stream) = UnixStream::connect(paths::socket_path()) else {
+        return Ok(());
+    };
+    send(&mut stream, &Request::Stop)?;
+    let _ = read_response(&mut BufReader::new(stream));
+    println!("stopped the running daemon");
+    Ok(())
+}
+
+/// The process whose life a held lock follows: the agent, or else this terminal session.
 pub fn resolve_owner(config: &Config) -> i32 {
     if let Ok(value) = env::var("MAITRED_OWNER_PID")
         && let Ok(pid) = value.parse()

@@ -51,6 +51,62 @@ pub fn free_memory_percent() -> Option<u32> {
     Some(level.max(0) as u32)
 }
 
+/// What admission looks at, measured at one moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Load {
+    pub pressure: Option<Pressure>,
+    /// Memory the kernel counts as available: free, inactive and purgeable pages.
+    pub available_bytes: Option<u64>,
+    pub load_average: Option<f64>,
+    pub cores: f64,
+}
+
+impl Load {
+    pub fn measure() -> Load {
+        Load {
+            pressure: memory_pressure(),
+            available_bytes: available_memory_bytes(),
+            load_average: load_average(),
+            cores: logical_cores(),
+        }
+    }
+}
+
+fn available_memory_bytes() -> Option<u64> {
+    const PERCENT: u64 = 100;
+    let total = sysctl_u64("hw.memsize")?;
+    let percent = u64::from(free_memory_percent()?);
+    Some(total / PERCENT * percent)
+}
+
+/// The 1-minute load average: threads running or waiting to run.
+fn load_average() -> Option<f64> {
+    let mut averages = [0f64; 3];
+    let filled = unsafe { libc::getloadavg(averages.as_mut_ptr(), 3) };
+    (filled >= 1).then_some(averages[0])
+}
+
+fn logical_cores() -> f64 {
+    let cores = sysctl_i32("hw.logicalcpu").unwrap_or(1);
+    f64::from(cores.max(1))
+}
+
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let name = CString::new(name).ok()?;
+    let mut value: u64 = 0;
+    let mut size = size_of::<u64>();
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0).then_some(value)
+}
+
 fn sysctl_i32(name: &str) -> Option<i32> {
     let name = CString::new(name).ok()?;
     let mut value: i32 = 0;

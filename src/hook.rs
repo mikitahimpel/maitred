@@ -1,5 +1,5 @@
-//! The Claude Code PreToolUse hook: refuses a shell command that needs a resource the agent
-//! has not acquired, and tells the agent how to acquire it.
+//! The Claude Code PreToolUse hook: refuses a shell command that needs a lock the agent has
+//! not acquired, and tells the agent how to acquire it.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -42,7 +42,7 @@ pub fn run(config: &Config) -> Result<ExitCode> {
         if !pattern.is_match(command) {
             continue;
         }
-        let holds = touch(&rule.resource, owner_pid);
+        let holds = touch(&rule.lock, owner_pid);
         if rule.mode == HookMode::Require && holds == Some(false) {
             print_denial(&denial_message(rule));
             return Ok(ExitCode::SUCCESS);
@@ -52,9 +52,9 @@ pub fn run(config: &Config) -> Result<ExitCode> {
 }
 
 /// `None` when the daemon cannot answer: the command then runs, as if maitred were absent.
-fn touch(resource: &str, owner_pid: i32) -> Option<bool> {
+fn touch(lock: &str, owner_pid: i32) -> Option<bool> {
     let request = Request::Touch {
-        resource: resource.into(),
+        lock: lock.into(),
         owner_pid,
     };
     match client::call(&request) {
@@ -67,11 +67,12 @@ fn denial_message(rule: &HookRule) -> String {
     if let Some(message) = &rule.message {
         return message.clone();
     }
-    let resource = &rule.resource;
+    let lock = &rule.lock;
     format!(
-        "This Mac caps how many {resource} run at once. First run `maitred acquire {resource}`: \
-         it waits for a free one, starts it for this task and prints how to use it. Then run \
-         this command again. Run `maitred release {resource}` when the task no longer needs it."
+        "This Mac limits how many {lock} run at once. First run `maitred acquire {lock}`: it \
+         waits until one is free and the Mac has room, starts it for this task and prints how \
+         to use it. Then run this command again. Run `maitred release {lock}` when the task no \
+         longer needs it."
     )
 }
 

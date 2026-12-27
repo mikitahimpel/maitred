@@ -1,0 +1,32 @@
+# A tag v* builds a universal macOS binary and attaches it to a GitHub release, which
+# install.sh downloads.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Add both Mac targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output maitred \
+            target/aarch64-apple-darwin/release/maitred \
+            target/x86_64-apple-darwin/release/maitred
+          tar -czf maitred-macos-universal.tar.gz maitred
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" maitred-macos-universal.tar.gz --generate-notes

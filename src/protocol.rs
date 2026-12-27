@@ -1,7 +1,7 @@
 //! Messages between the CLI and the daemon: one JSON object per line over a Unix socket.
 //!
 //! A request is one line. The daemon answers with one line, except for `Acquire`, which may
-//! first send any number of `Waiting` lines. A lease acquired with `hold: false` lives as long
+//! first send any number of `Waiting` lines. A lock acquired with `hold: false` lives as long
 //! as the connection does.
 
 use std::collections::BTreeMap;
@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Acquire(AcquireRequest),
     Release {
-        resource: String,
+        lock: String,
         owner_pid: i32,
     },
-    /// Answers whether the owner holds the resource, and marks that lease as used.
+    /// Answers whether the owner holds the lock, and marks it as used.
     Touch {
-        resource: String,
+        lock: String,
         owner_pid: i32,
     },
     Status,
@@ -33,10 +33,10 @@ pub enum Request {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcquireRequest {
-    pub resource: String,
+    pub lock: String,
     pub task: String,
     pub owner_pid: i32,
-    /// Keep the lease after the connection closes, until released or the owner exits.
+    /// Keep the lock after the connection closes, until released or the owner exits.
     pub hold: bool,
 }
 
@@ -58,7 +58,7 @@ pub struct Grant {
     pub lease_id: u64,
     pub slot: u32,
     pub handle: Option<String>,
-    /// Set in the environment of the command that runs inside the slot.
+    /// Set in the environment of the command that runs under the lock.
     pub env: BTreeMap<String, String>,
     /// What the plugin wants the agent to read, such as which simulator to use.
     pub message: Option<String>,
@@ -67,23 +67,41 @@ pub struct Grant {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub pressure: Option<String>,
-    pub free_memory_percent: Option<u32>,
-    pub resources: Vec<ResourceStatus>,
+    pub available_memory_gb: Option<f64>,
+    pub load_per_core: Option<f64>,
+    /// Memory and cores held back for work that started too recently to show in the load.
+    pub reserved_memory_gb: f64,
+    pub reserved_cores: f64,
+    pub locks: Vec<LockStatus>,
+    pub groups: Vec<GroupStatus>,
     pub leases: Vec<LeaseStatus>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ResourceStatus {
+pub struct LockStatus {
     pub name: String,
     pub capacity: u32,
     pub in_use: u32,
-    pub waiting: Vec<String>,
+    pub waiting: Vec<WaiterStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WaiterStatus {
+    pub task: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GroupStatus {
+    pub name: String,
+    pub capacity: u32,
+    pub in_use: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LeaseStatus {
     pub id: u64,
-    pub resource: String,
+    pub lock: String,
     pub task: String,
     pub owner_pid: i32,
     pub slot: u32,
