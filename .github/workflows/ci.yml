@@ -1,0 +1,38 @@
+# Every pull request and push to main: formatting, lints, tests and the Nix build.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  rust:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Install and uninstall in a throwaway home
+        run: |
+          cargo build --locked
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home/.claude" "$home/.local/bin"
+          echo '{"theme": "auto"}' > "$home/.claude/settings.json"
+          cp target/debug/maitred "$home/.local/bin/maitred"
+          export HOME="$home" MAITRED_STATE_DIR="$RUNNER_TEMP/state"
+          "$home/.local/bin/maitred" install --no-launchd
+          test -L "$home/.local/bin/xcodebuild"
+          grep -q "maitred hook" "$home/.claude/settings.json"
+          # A busy runner must not make the trial run wait on the load limits.
+          printf '[defaults]\nblock_at = "critical"\nmax_load_per_core = 1000\n' > "$RUNNER_TEMP/ci.toml"
+          MAITRED_CONFIG="$RUNNER_TEMP/ci.toml" "$home/.local/bin/maitred" run build -- true
+          "$home/.local/bin/maitred" uninstall --purge
+          test ! -e "$home/.local/bin/xcodebuild"
+          test ! -e "$home/.local/bin/maitred"
+          test ! -e "$home/.config/maitred"
+          jq -e '. == {"theme": "auto"}' "$home/.claude/settings.json"

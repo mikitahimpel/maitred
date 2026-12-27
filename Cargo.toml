@@ -2,7 +2,7 @@
 name = "maitred"
 version = "0.1.0"
 edition = "2024"
-description = "Seats agents' heavy work (simulators, builds) on a Mac by a fixed number of slots"
+description = "Locks for agents' heavy work on a Mac, by type and by the Mac's load"
 license = "MIT"
 publish = false
 
