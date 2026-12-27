@@ -10,12 +10,12 @@ $ maitred status
 memory: pressure normal, 41% free
 
 RESOURCE          IN USE  WAITING
-ios-sim              3/3  ui-fix-us
-xcodebuild           2/2  rename-cat, kitchen-cooking
+ios-sim              3/3  checkout-flow
+xcodebuild           2/2  onboarding, settings-sheet
 
 RESOURCE       TASK                       OWNER  SLOT   IDLE  STATE     HANDLE
-ios-sim        ui-tabbar                  28364     1     3m  held      78E0…
-xcodebuild     ui-fix-loading              3758     1     0m  running
+ios-sim        tab-bar                    28364     1     3m  held      78E0…
+xcodebuild     loading-state               3758     1     0m  running
 ```
 
 ## How work gets a slot
@@ -58,6 +58,17 @@ daemon's log.
 instead of cloning a new one each time.
 
 ## Setup
+
+With Nix and home-manager, take this flake as an input and turn on its module:
+
+```nix
+imports = [ inputs.maitred.homeManagerModules.default ];
+maitred.enable = true;
+maitred.settings.resources.ios-sim.capacity = 4;   # any key of config.example.toml
+```
+
+It installs the command, writes the config, links the shims and runs the daemon as a launchd
+agent. Without Nix:
 
 ```sh
 cargo build --release
