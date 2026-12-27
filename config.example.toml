@@ -1,0 +1,40 @@
+# ~/.config/maitred/config.toml
+
+# Who owns a held lease: the nearest ancestor process with one of these names.
+# The lease ends when that process exits.
+owner_names = ["claude", "codex"]
+
+[admission]
+# No new slot while memory pressure is at this level or above: normal, warn, critical.
+block_at = "warn"
+# No new slot while less memory than this is available (as `memory_pressure` reports it).
+# min_free_percent = 10
+
+[resources.xcodebuild]
+capacity = 2
+# `maitred shims` links ~/.local/bin/xcodebuild to maitred, so every build waits its turn.
+shims = ["xcodebuild"]
+
+[resources.ios-sim]
+capacity = 3
+plugin = "~/Developer/maitred/plugins/ios-sim"
+# A simulator nobody touched for this long is shut down and its slot freed.
+idle_release_minutes = 45
+# Shut down simulators that maitred did not hand out (a manual boot, an agent going around it).
+reconcile = false
+
+[resources.ios-sim.env]
+# MAITRED_SIM_DEVICE_TYPE = "iPhone 17 Pro"
+# MAITRED_SIM_KEEP = "^Apple TV"
+
+# Agents' shell commands that boot a simulator need an ios-sim lease first.
+[[hook]]
+pattern = '\bsimctl\s+(boot|bootstatus|clone|create)\b|\bagent-device\s+(open|boot)\b'
+resource = "ios-sim"
+mode = "require"
+
+# Any other simulator command keeps the agent's lease from counting as idle.
+[[hook]]
+pattern = '\bsimctl\b|\bagent-device\b|\bxcodebuild\b.*-destination'
+resource = "ios-sim"
+mode = "touch"
