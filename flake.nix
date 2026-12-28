@@ -1,5 +1,5 @@
 {
-  description = "maitred: seats agents' simulators and builds on a Mac by a fixed number of slots";
+  description = "maitred: locks for agents' heavy work on a Mac, by type and by the Mac's load";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 

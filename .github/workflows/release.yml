@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # GitHub's arm64 macOS runners were too scarce to pick up jobs in December 2026; the Intel
+    # runner builds the arm64 binary just as well, by cross-compiling.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - name: Add both Mac targets
