@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use maitred_plugin::env as plugin_env;
 
+use crate::log::log;
 use crate::plugin;
 use crate::system;
 
@@ -55,10 +56,7 @@ pub(super) fn take_unclaimed_kept(shared: &Shared) -> Vec<Lease> {
             continue;
         }
         let mut lease = state.kept.remove(index).lease;
-        eprintln!(
-            "maitred: {} slot {} was not taken over",
-            lease.lock_name, lease.slot
-        );
+        log!("{} slot {} was not taken over", lease.lock_name, lease.slot);
         lease.stopping = true;
         unclaimed.push(lease.clone());
         state.leases.push(lease);
@@ -103,7 +101,7 @@ pub(super) fn reconcile_due(shared: &Shared, last_reconcile: &mut HashMap<String
         env.insert(plugin_env::LOCK.into(), name.clone());
         env.insert(plugin_env::HANDLES.into(), handles.join("\n"));
         if let Err(error) = plugin::reconcile(plugin_ref, &env) {
-            eprintln!("maitred: {error:#}");
+            log!("{error:#}");
         }
     }
 }
