@@ -10,12 +10,20 @@ use maitred_plugin::env as plugin_env;
 
 use crate::admission::{self, Refusal, Snapshot};
 use crate::config::Lock;
+use crate::log::log;
 use crate::plugin;
 use crate::protocol::{AcquireRequest, Grant, Response};
 use crate::system::Load;
 
 use super::release::{release_lease, remove_lease, touch};
-use super::{Lease, RECHECK_INTERVAL, Shared, State, Waiter, send};
+use super::{Lease, RECHECK_INTERVAL, Shared, State, Wait, Waiter, send};
+
+/// A lock granted to a request: its lease, its slot and how long it waited, for the log.
+pub(super) struct Turn {
+    lease_id: u64,
+    slot: u32,
+    waited: Option<String>,
+}
 
 pub(super) fn acquire(stream: UnixStream, shared: &Shared, request: AcquireRequest) -> Result<()> {
     let mut writer = stream.try_clone()?;
@@ -29,10 +37,11 @@ pub(super) fn acquire(stream: UnixStream, shared: &Shared, request: AcquireReque
         return send(&mut writer, &Response::Granted { grant });
     }
     let ticket = enqueue(shared, &request, &lock);
-    let Some((lease_id, slot)) = wait_for_turn(shared, &stream, ticket, &request, &lock)? else {
+    let Some(turn) = wait_for_turn(shared, &stream, ticket, &request, &lock)? else {
         return Ok(());
     };
-    let grant = match start_lease(shared, lease_id, slot, &request, &lock) {
+    let lease_id = turn.lease_id;
+    let grant = match start_lease(shared, &turn, &request, &lock) {
         Ok(grant) => grant,
         Err(error) => {
             let message = format!("{error:#}");
@@ -58,6 +67,7 @@ pub(super) fn enqueue(shared: &Shared, request: &AcquireRequest, lock: &Lock) ->
         priority: lock.priority,
         reason: String::new(),
         blocked_by_load: false,
+        wait: Wait::new(),
     });
     ticket
 }
@@ -69,7 +79,7 @@ pub(super) fn wait_for_turn(
     ticket: u64,
     request: &AcquireRequest,
     lock: &Lock,
-) -> Result<Option<(u64, u32)>> {
+) -> Result<Option<Turn>> {
     let mut writer = stream.try_clone()?;
     let mut state = shared.lock();
     loop {
@@ -127,6 +137,7 @@ pub(super) fn note_refusal(state: &mut State, ticket: u64, refusal: &Refusal) ->
     else {
         return false;
     };
+    waiter.wait.note(Some(refusal));
     let reason = refusal.reason();
     let changed = waiter.reason != reason;
     waiter.reason = reason.to_string();
@@ -139,12 +150,17 @@ pub(super) fn reserve(
     ticket: u64,
     request: &AcquireRequest,
     lock: &Lock,
-) -> (u64, u32) {
+) -> Turn {
     let slot = match take_kept_slot(state, &request.lock) {
         Some(slot) => slot,
         None => lowest_free_slot(state, &request.lock),
     };
-    state.waiters.retain(|waiter| waiter.ticket != ticket);
+    let index = state.waiters.iter().position(|w| w.ticket == ticket);
+    let mut waiter = index.map(|index| state.waiters.remove(index));
+    let waited = waiter.as_mut().and_then(|waiter| {
+        waiter.wait.note(None);
+        waiter.wait.summary()
+    });
     let now = Instant::now();
     state.leases.push(Lease {
         id: ticket,
@@ -161,7 +177,11 @@ pub(super) fn reserve(
         started: now,
         last_used: now,
     });
-    (ticket, slot)
+    Turn {
+        lease_id: ticket,
+        slot,
+        waited,
+    }
 }
 
 /// The slot of an instance kept running for this lock type, taken off the kept list.
@@ -171,9 +191,10 @@ pub(super) fn take_kept_slot(state: &mut State, lock_name: &str) -> Option<u32> 
         .iter()
         .position(|kept| kept.lease.lock_name == lock_name)?;
     let kept = state.kept.remove(index);
-    eprintln!(
-        "maitred: {} slot {} handed over still running",
-        lock_name, kept.lease.slot
+    log!(
+        "{} slot {} handed over still running",
+        lock_name,
+        kept.lease.slot
     );
     Some(kept.lease.slot)
 }
@@ -192,11 +213,11 @@ pub(super) fn lowest_free_slot(state: &State, lock_name: &str) -> u32 {
 /// Runs the plugin, if any, outside the mutex: starting a simulator takes a while.
 pub(super) fn start_lease(
     shared: &Shared,
-    lease_id: u64,
-    slot: u32,
+    turn: &Turn,
     request: &AcquireRequest,
     lock: &Lock,
 ) -> Result<Grant> {
+    let (lease_id, slot) = (turn.lease_id, turn.slot);
     let mut grant = Grant {
         lease_id,
         slot,
@@ -227,7 +248,10 @@ pub(super) fn start_lease(
         lease.starting = false;
         lease.grant = Some(grant.clone());
     }
-    eprintln!("maitred: {} slot {slot} to {}", request.lock, request.task);
+    match &turn.waited {
+        Some(waited) => log!("{} slot {slot} to {} {waited}", request.lock, request.task),
+        None => log!("{} slot {slot} to {}", request.lock, request.task),
+    }
     Ok(grant)
 }
 

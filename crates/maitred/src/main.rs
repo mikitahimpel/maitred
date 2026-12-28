@@ -5,6 +5,7 @@ mod config;
 mod daemon;
 mod hook;
 mod install;
+mod log;
 mod paths;
 mod plugin;
 mod protocol;

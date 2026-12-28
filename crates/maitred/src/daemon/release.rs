@@ -4,11 +4,13 @@ use std::time::Instant;
 
 use maitred_plugin::env as plugin_env;
 
+use crate::log::log;
 use crate::plugin;
 use crate::protocol::{Grant, Response};
 use crate::system;
 
 use super::acquire::lease_plugin_env;
+use super::wait::duration;
 use super::{Kept, Lease, Shared, State};
 
 /// Marks the owner's held lock of type `lock_name` as used and returns its grant.
@@ -72,9 +74,10 @@ pub(super) fn retire(state: &mut State, index: usize) -> Option<Lease> {
     let running = lease.handle().is_some();
     if lease.lock.hand_over && running && waited {
         let lease = state.leases.remove(index);
-        eprintln!(
-            "maitred: {} slot {} kept running for the next waiting task",
-            lease.lock_name, lease.slot
+        log!(
+            "{} slot {} kept running for the next waiting task",
+            lease.lock_name,
+            lease.slot
         );
         let since = Instant::now();
         state.kept.push(Kept { lease, since });
@@ -90,9 +93,12 @@ pub(super) fn stop_and_remove(shared: &Shared, lease: &Lease) {
 }
 
 pub(super) fn log_release(lease: &Lease, why: &str) {
-    eprintln!(
-        "maitred: {} slot {} from {}: {why}",
-        lease.lock_name, lease.slot, lease.task
+    let held = duration(lease.started.elapsed());
+    log!(
+        "{} slot {} from {} after {held}: {why}",
+        lease.lock_name,
+        lease.slot,
+        lease.task
     );
 }
 
@@ -106,7 +112,7 @@ pub(super) fn stop_instance(lease: &Lease) {
         lease.handle().unwrap_or_default(),
     );
     if let Err(error) = plugin::release(plugin_ref, &env) {
-        eprintln!("maitred: {error:#}");
+        log!("{error:#}");
     }
 }
 

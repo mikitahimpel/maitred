@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::admission::{Holding, Waiting};
 use crate::config::{Config, Lock};
+use crate::log::log;
 use crate::paths;
 use crate::protocol::{Grant, Request, Response};
 
@@ -20,11 +21,13 @@ mod acquire;
 mod reaper;
 mod release;
 mod status;
+mod wait;
 
 use acquire::acquire;
 use reaper::spawn_reaper;
 use release::{release_owned, signal_task, touch};
 use status::status;
+use wait::Wait;
 
 /// A waiting request re-checks the Mac's load this often even when no lock was released.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -79,6 +82,7 @@ struct Waiter {
     priority: i32,
     reason: String,
     blocked_by_load: bool,
+    wait: Wait,
 }
 
 /// A released instance left running for the next request of its lock type.
@@ -135,13 +139,13 @@ pub fn run(config: Config) -> Result<()> {
         changed: Condvar::new(),
     });
     spawn_reaper(Arc::clone(&shared));
-    eprintln!("maitred: listening on {}", paths::socket_path().display());
+    log!("listening on {}", paths::socket_path().display());
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let shared = Arc::clone(&shared);
         thread::spawn(move || {
             if let Err(error) = handle_connection(stream, &shared) {
-                eprintln!("maitred: {error:#}");
+                log!("{error:#}");
             }
         });
     }
@@ -195,7 +199,7 @@ fn handle_connection(stream: UnixStream, shared: &Shared) -> Result<()> {
         Request::Resume { target } => signal_task(shared, &target, libc::SIGCONT),
         Request::Stop => {
             send(&mut writer, &Response::Stopping)?;
-            eprintln!("maitred: stopping on request");
+            log!("stopping on request");
             std::process::exit(0);
         }
     };
