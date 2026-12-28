@@ -41,7 +41,7 @@ in
         priority = lib.mkDefault 1;
         idle_release_minutes = lib.mkDefault 45;
         group = lib.mkDefault "heavy";
-        plugin = lib.mkDefault "builtin:ios-sim";
+        plugin = lib.mkDefault "maitred-ios-sim";
         reconcile = lib.mkDefault false;
         hand_over = lib.mkDefault true;
       };

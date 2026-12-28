@@ -1,0 +1,13 @@
+[package]
+name = "maitred-ios-sim"
+version.workspace = true
+edition.workspace = true
+description = "maitred plugin: a pool of iOS simulators, one per lock slot"
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+regex = "1"
+serde_json = "1"
+maitred-plugin = { path = "../../crates/maitred-plugin" }

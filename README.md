@@ -24,7 +24,7 @@ heavy                4/4  (group)
 curl -fsSL https://raw.githubusercontent.com/mikitahimpel/maitred/main/install.sh | sh
 ```
 
-This puts `maitred` in `~/.local/bin` and runs `maitred install`, which:
+This puts `maitred` and its plugins in `~/.local/bin` and runs `maitred install`, which:
 
 - writes `~/.config/maitred/config.toml` (kept if it exists),
 - runs the daemon as a launchd agent,
@@ -34,7 +34,7 @@ This puts `maitred` in `~/.local/bin` and runs `maitred install`, which:
 `--no-launchd`, `--no-shims` and `--no-hook` leave a part out
 (`curl … | sh -s -- --no-hook`).
 
-To remove all of it, the binary included:
+To remove all of it, the programs included:
 
 ```sh
 maitred uninstall           # --purge also deletes the config, the log and the simulator pool
@@ -114,32 +114,34 @@ were not there: it must never be the reason work stops.
 
 ## Plugins
 
-A lock with a `plugin` starts and stops a real instance for each place. `builtin:ios-sim`
-keeps a pool of simulators named `maitred-sim-<slot>`, so tasks reuse them instead of cloning
-one each. Any executable works as a plugin:
+A lock with a `plugin` starts and stops a real instance for each place, such as a simulator.
+A plugin is a program of its own; maitred and the plugins know nothing of each other and meet
+only in the interface, [`crates/maitred-plugin`](crates/maitred-plugin/src/lib.rs):
 
-| Call | Environment | Does |
+| Action | Environment | Does |
 |---|---|---|
-| `acquire` | `MAITRED_SLOT`, `MAITRED_TASK`, the lock's `env` | Starts the slot's instance and prints `{"handle", "env", "message"}` as JSON |
+| `acquire` | `MAITRED_SLOT`, `MAITRED_TASK` | Starts the slot's instance and prints `{"handle", "env", "message"}` as JSON |
 | `release` | `MAITRED_HANDLE` | Stops that instance |
 | `reconcile` | `MAITRED_HANDLES`, one per line | Stops instances maitred did not hand out (with `reconcile = true`) |
+| `purge` | | Deletes everything the plugin created (`maitred uninstall --purge`) |
 
-Its stdout must hold only that JSON; everything else goes to stderr, which lands in the log.
+Every action also gets `MAITRED_LOCK` and the lock's `env` table, which carries the plugin's
+own settings. Stdout holds only the JSON; everything else goes to stderr, which lands in the
+log. A plugin in Rust implements the crate's `Plugin` trait and calls `maitred_plugin::run`;
+one in any other language follows the table.
+
+`plugin = "maitred-ios-sim"` names a program, looked up next to `maitred` and then on PATH; a
+value with a `/` is a path, relative to the config's folder.
 
 With `hand_over = true`, a released instance is not stopped while another request for the same
 lock waits: that request gets the slot with the instance still running, so a simulator passes
 between tasks without a shutdown and a boot. `acquire` must therefore accept an instance that
 is already running. If the request has not taken it within two minutes (it may be waiting for
-the Mac's load), the instance is stopped. The ios-sim plugin also reads these from the lock's
-`env`:
+the Mac's load), the instance is stopped.
 
-| Variable | Does |
+| Plugin | Does |
 |---|---|
-| `MAITRED_SIM_DEVICE_TYPE` | Device type of new simulators; default the newest iPhone Pro |
-| `MAITRED_SIM_RUNTIME` | Runtime of new simulators; default the newest iOS |
-| `MAITRED_SIM_PREFIX` | Name prefix of the pool; default `maitred-sim` |
-| `MAITRED_SIM_KEEP` | Regex of simulator names that `reconcile` leaves running |
-| `MAITRED_SIM_ERASE` | `1` erases apps and data on release; set `hand_over = false` with it |
+| [`maitred-ios-sim`](plugins/ios-sim) | A pool of iOS simulators, one per slot, reused across tasks |
 
 ## Files
 

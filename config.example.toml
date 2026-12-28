@@ -37,7 +37,7 @@ warmup_seconds = 60
 priority = 1                 # an agent waiting to test goes before a new build
 idle_release_minutes = 45
 group = "heavy"
-plugin = "builtin:ios-sim"   # a pool of simulators named maitred-sim-<slot>
+plugin = "maitred-ios-sim"    # a pool of simulators named maitred-sim-<slot>
 # Shut down simulators that maitred did not hand out (a manual boot, an agent going around it).
 reconcile = false
 # A released simulator goes to the next waiting task still booted, instead of shutting down

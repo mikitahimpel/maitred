@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use maitred_plugin::env as plugin_env;
 
 use crate::admission::{self, Holding, Refusal, Snapshot, Waiting};
 use crate::config::{Config, Lock};
@@ -416,9 +417,9 @@ fn start_lease(
 
 fn plugin_env(lock: &Lock, name: &str, task: &str, slot: u32) -> BTreeMap<String, String> {
     let mut env = lock.env.clone();
-    env.insert("MAITRED_LOCK".into(), name.into());
-    env.insert("MAITRED_TASK".into(), task.into());
-    env.insert("MAITRED_SLOT".into(), slot.to_string());
+    env.insert(plugin_env::LOCK.into(), name.into());
+    env.insert(plugin_env::TASK.into(), task.into());
+    env.insert(plugin_env::SLOT.into(), slot.to_string());
     env
 }
 
@@ -536,7 +537,10 @@ fn stop_instance(lease: &Lease) {
         return;
     };
     let mut env = plugin_env(&lease.lock, &lease.lock_name, &lease.task, lease.slot);
-    env.insert("MAITRED_HANDLE".into(), lease.handle().unwrap_or_default());
+    env.insert(
+        plugin_env::HANDLE.into(),
+        lease.handle().unwrap_or_default(),
+    );
     if let Err(error) = plugin::release(plugin_ref, &env) {
         eprintln!("maitred: {error:#}");
     }
@@ -744,8 +748,8 @@ fn reconcile_due(shared: &Shared, last_reconcile: &mut HashMap<String, Instant>)
         };
         last_reconcile.insert(name.clone(), Instant::now());
         let mut env = lock.env.clone();
-        env.insert("MAITRED_LOCK".into(), name.clone());
-        env.insert("MAITRED_HANDLES".into(), handles.join("\n"));
+        env.insert(plugin_env::LOCK.into(), name.clone());
+        env.insert(plugin_env::HANDLES.into(), handles.join("\n"));
         if let Err(error) = plugin::reconcile(plugin_ref, &env) {
             eprintln!("maitred: {error:#}");
         }

@@ -8,11 +8,11 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use crate::builtin;
 use crate::claude_settings;
 use crate::client;
-use crate::config::{Config, DEFAULT_CONFIG};
+use crate::config::{Config, DEFAULT_CONFIG, Lock};
 use crate::paths;
+use crate::plugin;
 use crate::shim;
 
 const LAUNCHD_LABEL: &str = "com.github.mikitahimpel.maitred";
@@ -42,14 +42,17 @@ pub fn install(parts: Parts) -> Result<()> {
 }
 
 pub fn uninstall(purge: bool) -> Result<()> {
+    // Read before --purge deletes the config: it names the plugins to purge and remove.
+    let plugin_locks = plugin_locks();
     remove_launch_agent()?;
     client::stop_daemon()?;
     shim::remove_all(&paths::bin_dir())?;
     claude_settings::remove_hook(&paths::claude_settings_path())?;
     if purge {
-        purge_data();
+        purge_plugins(&plugin_locks);
+        purge_files();
     }
-    remove_own_binary()?;
+    remove_installed_binaries(&plugin_locks)?;
     println!("maitred is uninstalled.");
     Ok(())
 }
@@ -163,11 +166,31 @@ fn warn_if_shims_are_shadowed(config: &Config) {
     }
 }
 
-/// Deletes the config, the daemon's files and the simulator pool.
-fn purge_data() {
-    if let Err(error) = builtin::ios_sim::purge() {
-        println!("left the simulator pool: {error:#}");
+/// The configured lock types that have a plugin. A broken config has none to clean up.
+fn plugin_locks() -> Vec<(String, Lock)> {
+    let Ok(config) = Config::load() else {
+        return Vec::new();
+    };
+    let locks = config.locks.into_iter();
+    locks.filter(|(_, lock)| lock.plugin.is_some()).collect()
+}
+
+/// Lets each plugin delete what it created, such as the simulator pool.
+fn purge_plugins(plugin_locks: &[(String, Lock)]) {
+    for (name, lock) in plugin_locks {
+        let Some(plugin_ref) = &lock.plugin else {
+            continue;
+        };
+        let mut env = lock.env.clone();
+        env.insert(maitred_plugin::env::LOCK.into(), name.clone());
+        if let Err(error) = plugin::purge(plugin_ref, &env) {
+            println!("left what lock {name}'s plugin created: {error:#}");
+        }
     }
+}
+
+/// Deletes the config and the daemon's files.
+fn purge_files() {
     let config_dir = paths::config_path().parent().map(Path::to_path_buf);
     for dir in config_dir.into_iter().chain([paths::state_dir()]) {
         if dir.exists() && fs::remove_dir_all(&dir).is_ok() {
@@ -176,16 +199,26 @@ fn purge_data() {
     }
 }
 
-/// Removes the binary when install.sh put it in ~/.local/bin; a package manager's copy stays.
-fn remove_own_binary() -> Result<()> {
+/// Removes maitred and the plugin programs next to it when install.sh put them in
+/// ~/.local/bin; a package manager's copies stay.
+fn remove_installed_binaries(plugin_locks: &[(String, Lock)]) -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
-    let installed = paths::bin_dir().join("maitred");
-    let installed = installed.canonicalize().unwrap_or(installed);
-    if exe == installed {
-        fs::remove_file(&exe)?;
-        println!("removed {}", exe.display());
-    } else {
+    let bin_dir = paths::bin_dir();
+    let bin_dir = bin_dir.canonicalize().unwrap_or(bin_dir);
+    if exe.parent() != Some(bin_dir.as_path()) {
         println!("left {}: remove it the way it was installed", exe.display());
+        return Ok(());
+    }
+    let plugin_refs = plugin_locks
+        .iter()
+        .filter_map(|(_, lock)| lock.plugin.as_ref());
+    let programs = plugin_refs.filter_map(|plugin_ref| plugin::program(plugin_ref).ok());
+    let beside = programs.filter(|program| program.parent() == Some(bin_dir.as_path()));
+    let mut binaries: Vec<PathBuf> = beside.chain([exe]).collect();
+    binaries.dedup();
+    for binary in binaries {
+        fs::remove_file(&binary)?;
+        println!("removed {}", binary.display());
     }
     Ok(())
 }
