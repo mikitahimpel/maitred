@@ -1,4 +1,4 @@
-# Every pull request and push to main: formatting, lints, tests and the Nix build.
+# Every pull request and push to main: formatting, lints, tests and an install round trip.
 name: ci
 
 on:
