@@ -82,6 +82,8 @@ struct LockTable {
     shims: Vec<String>,
     #[serde(default)]
     reconcile: bool,
+    #[serde(default)]
+    hand_over: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +137,8 @@ pub struct Lock {
     pub env: BTreeMap<String, String>,
     pub shims: Vec<String>,
     pub reconcile: bool,
+    /// A released instance stays running for a request already waiting on this lock type.
+    pub hand_over: bool,
 }
 
 #[derive(Debug)]
@@ -204,6 +208,7 @@ struct LockExtras {
     env: BTreeMap<String, String>,
     shims: Vec<String>,
     reconcile: bool,
+    hand_over: bool,
 }
 
 fn parse(text: &str, base: &Path) -> Result<Config> {
@@ -243,6 +248,7 @@ fn split_table(table: LockTable, base: &Path) -> (Limits, LockExtras) {
         env: table.env,
         shims: table.shims,
         reconcile: table.reconcile,
+        hand_over: table.hand_over,
     };
     (limits, extras)
 }
@@ -284,6 +290,7 @@ fn resolve(defaults: &Limits, own: &Limits, extras: LockExtras) -> Lock {
         env: extras.env,
         shims: extras.shims,
         reconcile: extras.reconcile,
+        hand_over: extras.hand_over,
     }
 }
 
@@ -305,6 +312,9 @@ fn validate(config: &Config) -> Result<()> {
         }
         if lock.reconcile && lock.plugin.is_none() {
             bail!("lock {name}: reconcile needs a plugin");
+        }
+        if lock.hand_over && lock.plugin.is_none() {
+            bail!("lock {name}: hand_over needs a plugin");
         }
         if let Some(group) = &lock.group
             && !config.groups.contains_key(group)
@@ -381,5 +391,6 @@ mod tests {
     fn unknown_keys_and_missing_groups_are_errors() {
         assert!(parse("[locks.a]\ncapasity = 1", Path::new("/")).is_err());
         assert!(parse("[locks.a]\ngroup = \"heavy\"", Path::new("/")).is_err());
+        assert!(parse("[locks.a]\nhand_over = true", Path::new("/")).is_err());
     }
 }

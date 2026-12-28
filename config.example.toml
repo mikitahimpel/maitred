@@ -40,10 +40,14 @@ group = "heavy"
 plugin = "builtin:ios-sim"   # a pool of simulators named maitred-sim-<slot>
 # Shut down simulators that maitred did not hand out (a manual boot, an agent going around it).
 reconcile = false
+# A released simulator goes to the next waiting task still booted, instead of shutting down
+# and booting again. It keeps the last task's apps; turn this off with MAITRED_SIM_ERASE.
+hand_over = true
 
 [locks.ios-sim.env]
 # MAITRED_SIM_DEVICE_TYPE = "iPhone 17 Pro"
 # MAITRED_SIM_KEEP = "^Apple TV"
+# MAITRED_SIM_ERASE = "1"     # erase apps and data on release (with hand_over = false)
 
 # One limit shared by several lock types.
 [groups.heavy]

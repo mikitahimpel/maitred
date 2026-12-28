@@ -28,7 +28,11 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
 /// Plugins look for untracked instances this often; a simulator boot alone takes ~30 s.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+/// An instance kept for a waiting request is stopped after this long. The request may be
+/// held back by the Mac's load, and the running instance takes memory it waits for.
+const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[derive(Clone)]
 struct Lease {
     id: u64,
     lock_name: String,
@@ -39,6 +43,8 @@ struct Lease {
     slot: u32,
     /// Set while the plugin is still starting the instance.
     starting: bool,
+    /// Set while the plugin stops the instance; the place stays taken until it is down.
+    stopping: bool,
     paused: bool,
     grant: Option<Grant>,
     started: Instant,
@@ -71,10 +77,17 @@ struct Waiter {
     blocked_by_load: bool,
 }
 
+/// A released instance left running for the next request of its lock type.
+struct Kept {
+    lease: Lease,
+    since: Instant,
+}
+
 #[derive(Default)]
 struct State {
     leases: Vec<Lease>,
     waiters: Vec<Waiter>,
+    kept: Vec<Kept>,
     next_id: u64,
 }
 
@@ -310,7 +323,10 @@ fn note_refusal(state: &mut State, ticket: u64, refusal: &Refusal) -> bool {
 }
 
 fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest, lock: &Lock) -> (u64, u32) {
-    let slot = lowest_free_slot(state, &request.lock);
+    let slot = match take_kept_slot(state, &request.lock) {
+        Some(slot) => slot,
+        None => lowest_free_slot(state, &request.lock),
+    };
     state.waiters.retain(|waiter| waiter.ticket != ticket);
     let now = Instant::now();
     state.leases.push(Lease {
@@ -322,6 +338,7 @@ fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest, lock: &Lock
         hold: request.hold,
         slot,
         starting: true,
+        stopping: false,
         paused: false,
         grant: None,
         started: now,
@@ -330,10 +347,25 @@ fn reserve(state: &mut State, ticket: u64, request: &AcquireRequest, lock: &Lock
     (ticket, slot)
 }
 
-fn lowest_free_slot(state: &State, lock_name: &str) -> u32 {
-    let used: Vec<u32> = state
-        .leases
+/// The slot of an instance kept running for this lock type, taken off the kept list.
+fn take_kept_slot(state: &mut State, lock_name: &str) -> Option<u32> {
+    let index = state
+        .kept
         .iter()
+        .position(|kept| kept.lease.lock_name == lock_name)?;
+    let kept = state.kept.remove(index);
+    eprintln!(
+        "maitred: {} slot {} handed over still running",
+        lock_name, kept.lease.slot
+    );
+    Some(kept.lease.slot)
+}
+
+fn lowest_free_slot(state: &State, lock_name: &str) -> u32 {
+    let leases = state.leases.iter();
+    let kept = state.kept.iter().map(|kept| &kept.lease);
+    let used: Vec<u32> = leases
+        .chain(kept)
         .filter(|l| l.lock_name == lock_name)
         .map(|l| l.slot)
         .collect();
@@ -418,7 +450,8 @@ fn wait_for_disconnect(stream: &UnixStream) {
 fn touch(shared: &Shared, lock_name: &str, owner_pid: i32) -> Option<Grant> {
     let mut state = shared.lock();
     let mut leases = state.leases.iter_mut();
-    let lease = leases.find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid && l.hold)?;
+    let lease = leases
+        .find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid && l.hold && !l.stopping)?;
     lease.last_used = Instant::now();
     lease.grant.clone()
 }
@@ -427,7 +460,8 @@ fn release_owned(shared: &Shared, lock_name: &str, owner_pid: i32) -> bool {
     let lease_id = {
         let state = shared.lock();
         let mut leases = state.leases.iter();
-        let lease = leases.find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid);
+        let lease =
+            leases.find(|l| l.lock_name == lock_name && l.owner_pid == owner_pid && !l.stopping);
         lease.map(|lease| lease.id)
     };
     match lease_id {
@@ -445,12 +479,49 @@ fn remove_lease(shared: &Shared, lease_id: u64) -> Option<Lease> {
 }
 
 fn release_lease(shared: &Shared, lease_id: u64, why: &str) -> bool {
-    let Some(lease) = remove_lease(shared, lease_id) else {
-        return false;
+    let to_stop = {
+        let mut state = shared.lock();
+        let mut leases = state.leases.iter();
+        let Some(index) = leases.position(|l| l.id == lease_id && !l.stopping) else {
+            return false;
+        };
+        log_release(&state.leases[index], why);
+        let to_stop = retire(&mut state, index);
+        shared.changed.notify_all();
+        to_stop
     };
-    stop_instance(&lease);
-    log_release(&lease, why);
+    if let Some(lease) = to_stop {
+        stop_and_remove(shared, &lease);
+    }
     true
+}
+
+/// Hands the lease's instance on to a request already waiting for the same lock type, or
+/// marks the lease as stopping and returns a copy of it to stop. Deciding both under one
+/// mutex keeps a new lease from getting the slot of an instance that is shutting down.
+fn retire(state: &mut State, index: usize) -> Option<Lease> {
+    let lease = &state.leases[index];
+    // A request held back by the Mac's load would not take the instance soon.
+    let mut waiters = state.waiters.iter();
+    let waited = waiters.any(|w| w.lock_name == lease.lock_name && !w.blocked_by_load);
+    let running = lease.handle().is_some();
+    if lease.lock.hand_over && running && waited {
+        let lease = state.leases.remove(index);
+        eprintln!(
+            "maitred: {} slot {} kept running for the next waiting task",
+            lease.lock_name, lease.slot
+        );
+        let since = Instant::now();
+        state.kept.push(Kept { lease, since });
+        return None;
+    }
+    state.leases[index].stopping = true;
+    Some(state.leases[index].clone())
+}
+
+fn stop_and_remove(shared: &Shared, lease: &Lease) {
+    stop_instance(lease);
+    remove_lease(shared, lease.id);
 }
 
 fn log_release(lease: &Lease, why: &str) {
@@ -592,9 +663,11 @@ fn spawn_reaper(shared: Arc<Shared>) {
         let mut last_reconcile: HashMap<String, Instant> = HashMap::new();
         loop {
             thread::sleep(REAP_INTERVAL);
-            for (lease, why) in take_expired(&shared) {
-                stop_instance(&lease);
-                log_release(&lease, why);
+            for (lease_id, why) in expired_leases(&shared) {
+                release_lease(&shared, lease_id, why);
+            }
+            for lease in take_unclaimed_kept(&shared) {
+                stop_and_remove(&shared, &lease);
             }
             reconcile_due(&shared, &mut last_reconcile);
             // Waiters re-check on their own timer too; this wakes them after a release.
@@ -603,22 +676,42 @@ fn spawn_reaper(shared: Arc<Shared>) {
     });
 }
 
-/// Removes held locks whose owner exited or that sat unused past their type's limit.
-fn take_expired(shared: &Shared) -> Vec<(Lease, &'static str)> {
+/// Held locks whose owner exited or that sat unused past their type's limit.
+fn expired_leases(shared: &Shared) -> Vec<(u64, &'static str)> {
+    let state = shared.lock();
+    let leases = state.leases.iter();
+    let expired = leases.filter_map(|lease| Some((lease.id, expiry_reason(lease)?)));
+    expired.collect()
+}
+
+/// Kept instances that no request waits for any more, or that waited too long. They go back
+/// on the lease list as stopping, so their slot stays taken while they shut down.
+fn take_unclaimed_kept(shared: &Shared) -> Vec<Lease> {
     let mut state = shared.lock();
-    let mut expired = Vec::new();
+    let mut unclaimed = Vec::new();
     let mut index = 0;
-    while index < state.leases.len() {
-        match expiry_reason(&state.leases[index]) {
-            Some(why) => expired.push((state.leases.remove(index), why)),
-            None => index += 1,
+    while index < state.kept.len() {
+        let kept = &state.kept[index];
+        let lock_name = &kept.lease.lock_name;
+        let waited = state.waiters.iter().any(|w| &w.lock_name == lock_name);
+        if waited && kept.since.elapsed() < HAND_OVER_TIMEOUT {
+            index += 1;
+            continue;
         }
+        let mut lease = state.kept.remove(index).lease;
+        eprintln!(
+            "maitred: {} slot {} was not taken over",
+            lease.lock_name, lease.slot
+        );
+        lease.stopping = true;
+        unclaimed.push(lease.clone());
+        state.leases.push(lease);
     }
-    expired
+    unclaimed
 }
 
 fn expiry_reason(lease: &Lease) -> Option<&'static str> {
-    if !lease.hold || lease.starting {
+    if !lease.hold || lease.starting || lease.stopping {
         return None;
     }
     if !system::pid_alive(lease.owner_pid) {
@@ -669,5 +762,8 @@ fn settled_handles(shared: &Shared, lock_name: &str) -> Option<Vec<String>> {
     if leases.iter().any(|lease| lease.starting) {
         return None;
     }
-    Some(leases.iter().filter_map(|lease| lease.handle()).collect())
+    let kept = state.kept.iter().map(|kept| &kept.lease);
+    let kept = kept.filter(|lease| lease.lock_name == lock_name);
+    let all = leases.into_iter().chain(kept);
+    Some(all.filter_map(|lease| lease.handle()).collect())
 }

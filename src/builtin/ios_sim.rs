@@ -6,6 +6,7 @@
 //! - `MAITRED_SIM_RUNTIME`: runtime identifier; default the newest available iOS runtime
 //! - `MAITRED_SIM_PREFIX`: name prefix of the pool's devices; default `maitred-sim`
 //! - `MAITRED_SIM_KEEP`: regex of device names that reconcile leaves running
+//! - `MAITRED_SIM_ERASE`: `1` erases a simulator's apps and data when it is released
 
 use std::env;
 use std::process::{Command, Stdio};
@@ -76,8 +77,13 @@ fn create(name: &str) -> Result<String> {
 
 fn release() -> Result<()> {
     let handle = env::var("MAITRED_HANDLE").unwrap_or_default();
-    if !handle.is_empty() {
-        shutdown(&handle);
+    if handle.is_empty() {
+        return Ok(());
+    }
+    shutdown(&handle);
+    let erase = env::var("MAITRED_SIM_ERASE").is_ok_and(|value| value == "1");
+    if erase {
+        simctl(&["erase", &handle])?;
     }
     Ok(())
 }

@@ -43,6 +43,7 @@ in
         group = lib.mkDefault "heavy";
         plugin = lib.mkDefault "builtin:ios-sim";
         reconcile = lib.mkDefault false;
+        hand_over = lib.mkDefault true;
       };
       groups.heavy.capacity = lib.mkDefault 4;
       hook = lib.mkDefault [
