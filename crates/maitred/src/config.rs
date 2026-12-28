@@ -11,10 +11,7 @@ use crate::paths;
 use crate::system::Pressure;
 
 /// Written by `maitred install`, and used as is when there is no config file.
-pub const DEFAULT_CONFIG: &str = include_str!("../config.example.toml");
-
-/// A `plugin` value naming a plugin compiled into maitred instead of an executable.
-const BUILTIN_PREFIX: &str = "builtin:";
+pub const DEFAULT_CONFIG: &str = include_str!("../../../config.example.toml");
 
 /// Values for a lock type that neither its table nor `[defaults]` sets.
 const FALLBACK_CAPACITY: u32 = 2;
@@ -113,10 +110,13 @@ pub enum HookMode {
     Touch,
 }
 
+/// A lock's plugin program.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PluginRef {
-    Builtin(String),
-    Executable(PathBuf),
+    /// A `plugin` value with a `/` or a leading `~`.
+    Path(PathBuf),
+    /// A bare program name, looked up next to maitred's own executable and then on PATH.
+    Command(String),
 }
 
 /// A lock type with every setting decided.
@@ -244,7 +244,10 @@ fn split_table(table: LockTable, base: &Path) -> (Limits, LockExtras) {
     };
     let extras = LockExtras {
         group: table.group,
-        plugin: table.plugin.map(|plugin| plugin_ref(&plugin, base)),
+        plugin: table
+            .plugin
+            .as_deref()
+            .map(|plugin| plugin_ref(plugin, base)),
         env: table.env,
         shims: table.shims,
         reconcile: table.reconcile,
@@ -299,10 +302,10 @@ fn gigabytes_to_bytes(gigabytes: f64) -> u64 {
 }
 
 fn plugin_ref(value: &str, base: &Path) -> PluginRef {
-    match value.strip_prefix(BUILTIN_PREFIX) {
-        Some(name) => PluginRef::Builtin(name.to_string()),
-        None => PluginRef::Executable(expand_path(Path::new(value), base)),
+    if value.contains('/') || value.starts_with('~') {
+        return PluginRef::Path(expand_path(Path::new(value), base));
     }
+    PluginRef::Command(value.to_string())
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -321,10 +324,10 @@ fn validate(config: &Config) -> Result<()> {
         {
             bail!("lock {name}: no [groups.{group}] table");
         }
-        if let Some(PluginRef::Builtin(plugin)) = &lock.plugin
-            && !crate::builtin::exists(plugin)
+        if let Some(PluginRef::Command(plugin)) = &lock.plugin
+            && plugin.contains(':')
         {
-            bail!("lock {name}: no built-in plugin named {plugin}");
+            bail!("lock {name}: plugin {plugin:?} is not a program name or a path");
         }
     }
     for (name, group) in &config.groups {
@@ -385,6 +388,16 @@ mod tests {
     fn unlisted_locks_can_be_refused() {
         let config = parse("allow_unlisted = false", Path::new("/")).unwrap();
         assert!(config.lock("gradle").is_none());
+    }
+
+    #[test]
+    fn plugin_is_a_program_name_or_a_path() {
+        let base = Path::new("/etc/maitred");
+        let command = PluginRef::Command("maitred-ios-sim".into());
+        assert_eq!(plugin_ref("maitred-ios-sim", base), command);
+        let relative = PluginRef::Path("/etc/maitred/plugins/gradle".into());
+        assert_eq!(plugin_ref("./plugins/gradle", base), relative);
+        assert!(parse("[locks.a]\nplugin = \"builtin:ios-sim\"", base).is_err());
     }
 
     #[test]

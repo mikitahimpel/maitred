@@ -167,15 +167,35 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "maitred"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "maitred-plugin",
  "regex",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "maitred-ios-sim"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "maitred-plugin",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "maitred-plugin"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

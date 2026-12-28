@@ -1,19 +1,13 @@
-[package]
-name = "maitred"
-version = "0.1.1"
-edition = "2024"
-description = "Locks for agents' heavy work on a Mac, by type and by the Mac's load"
-license = "MIT"
-publish = false
+# The core (crates/maitred) and the plugins (plugins/*) know nothing of each other: both
+# depend only on the plugin interface, crates/maitred-plugin.
+[workspace]
+resolver = "3"
+members = ["crates/*", "plugins/*"]
 
-[dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-libc = "0.2"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-toml = "0.9"
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
 
 [profile.release]
 strip = true

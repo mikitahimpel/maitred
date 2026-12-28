@@ -1,5 +1,4 @@
 mod admission;
-mod builtin;
 mod claude_settings;
 mod client;
 mod config;
@@ -85,9 +84,6 @@ enum Command {
     Stop,
     /// Claude Code PreToolUse hook: reads the hook's JSON on stdin.
     Hook,
-    /// Run a built-in plugin's action (acquire, release, reconcile, purge).
-    #[command(hide = true)]
-    Builtin { name: String, action: String },
 }
 
 fn main() -> ExitCode {
@@ -130,7 +126,6 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             return done(install::install(parts));
         }
         Command::Uninstall { purge } => return done(install::uninstall(purge)),
-        Command::Builtin { name, action } => return done(builtin::run(&name, &action)),
         Command::Stop => return done(client::stop_daemon()),
         _ => {}
     }
@@ -151,10 +146,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Resume { target } => signal(Request::Resume { target }),
         Command::Daemon => done(daemon::run(config)),
         Command::Hook => hook::run(&config),
-        Command::Install { .. }
-        | Command::Uninstall { .. }
-        | Command::Builtin { .. }
-        | Command::Stop => unreachable!("handled before loading the config"),
+        Command::Install { .. } | Command::Uninstall { .. } | Command::Stop => {
+            unreachable!("handled before loading the config")
+        }
     }
 }
 

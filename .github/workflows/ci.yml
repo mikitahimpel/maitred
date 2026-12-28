@@ -15,17 +15,19 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
       - name: Install and uninstall in a throwaway home
         run: |
-          cargo build --locked
+          cargo build --locked --workspace
           home="$RUNNER_TEMP/home"
           mkdir -p "$home/.claude" "$home/.local/bin"
           echo '{"theme": "auto"}' > "$home/.claude/settings.json"
-          cp target/debug/maitred "$home/.local/bin/maitred"
-          export HOME="$home" MAITRED_STATE_DIR="$RUNNER_TEMP/state"
+          cp target/debug/maitred target/debug/maitred-ios-sim "$home/.local/bin/"
+          # --purge deletes the plugin's simulators from the Mac's real CoreSimulator set, which a
+          # throwaway HOME does not isolate: give the round trip a pool of its own.
+          export HOME="$home" MAITRED_STATE_DIR="$RUNNER_TEMP/state" MAITRED_SIM_PREFIX=maitred-ci-sim
           "$home/.local/bin/maitred" install --no-launchd
           test -L "$home/.local/bin/xcodebuild"
           grep -q "maitred hook" "$home/.claude/settings.json"
@@ -35,5 +37,6 @@ jobs:
           "$home/.local/bin/maitred" uninstall --purge
           test ! -e "$home/.local/bin/xcodebuild"
           test ! -e "$home/.local/bin/maitred"
+          test ! -e "$home/.local/bin/maitred-ios-sim"
           test ! -e "$home/.config/maitred"
           jq -e '. == {"theme": "auto"}' "$home/.claude/settings.json"
