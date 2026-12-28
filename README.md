@@ -126,6 +126,21 @@ one each. Any executable works as a plugin:
 
 Its stdout must hold only that JSON; everything else goes to stderr, which lands in the log.
 
+With `hand_over = true`, a released instance is not stopped while another request for the same
+lock waits: that request gets the slot with the instance still running, so a simulator passes
+between tasks without a shutdown and a boot. `acquire` must therefore accept an instance that
+is already running. If the request has not taken it within two minutes (it may be waiting for
+the Mac's load), the instance is stopped. The ios-sim plugin also reads these from the lock's
+`env`:
+
+| Variable | Does |
+|---|---|
+| `MAITRED_SIM_DEVICE_TYPE` | Device type of new simulators; default the newest iPhone Pro |
+| `MAITRED_SIM_RUNTIME` | Runtime of new simulators; default the newest iOS |
+| `MAITRED_SIM_PREFIX` | Name prefix of the pool; default `maitred-sim` |
+| `MAITRED_SIM_KEEP` | Regex of simulator names that `reconcile` leaves running |
+| `MAITRED_SIM_ERASE` | `1` erases apps and data on release; set `hand_over = false` with it |
+
 ## Files
 
 - `~/.config/maitred/config.toml`: the config. The daemon reads it when it starts; after a

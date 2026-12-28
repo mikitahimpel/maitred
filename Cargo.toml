@@ -1,6 +1,6 @@
 [package]
 name = "maitred"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Locks for agents' heavy work on a Mac, by type and by the Mac's load"
 license = "MIT"

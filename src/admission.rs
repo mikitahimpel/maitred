@@ -193,6 +193,7 @@ mod tests {
             env: BTreeMap::new(),
             shims: Vec::new(),
             reconcile: false,
+            hand_over: false,
         }
     }
 
