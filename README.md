@@ -8,7 +8,7 @@ maitred decides what may start rather than capping what is already running.
 ```
 $ maitred status
 memory: pressure normal, 21.4 GB available
-cpu: load 0.82 per core
+cpu: 41% busy over the last 10 s
 held for work just started: 6.0 GB, 6.0 cores
 
 LOCK              IN USE  WAITING
@@ -58,10 +58,10 @@ Every key is in [config.example.toml](config.example.toml), which is also the de
 capacity = 2               # how many may run at once
 block_at = "warn"          # no new lock at this memory pressure or above
 min_free_memory_gb = 2     # a new lock must leave this much memory available
-max_load_per_core = 1.5    # ...and keep the load average per core at or below this
+max_cpu_percent = 85       # ...and keep the CPU at most this busy, in percent
 memory_gb = 1              # what one instance is expected to take
 cpu_cores = 1
-warmup_seconds = 90        # how long that expected cost counts, until the load shows it
+warmup_seconds = 90        # how long that expected cost counts, until the CPU shows it
 priority = 0               # higher goes first when several types wait for the Mac's load
 
 [locks.xcodebuild]
@@ -78,17 +78,23 @@ capacity = 4
 A request for a lock is granted when, in this order:
 
 1. no earlier request for the same lock is waiting,
-2. the lock and its group have a free place,
+2. the lock and its group have a free place, and fewer than `starts_at_once` instances of the
+   lock are still in their warmup,
 3. no request of a higher priority is waiting for the Mac's load,
 4. memory pressure is below `block_at`,
 5. the memory available, minus what work started in the last `warmup_seconds` is expected to
    take, minus this lock's `memory_gb`, is at least `min_free_memory_gb`,
-6. the load average plus the cores of recently started work plus this lock's `cpu_cores`,
-   per core, is at most `max_load_per_core`.
+6. the share of the CPU that was busy over the last 10 seconds, plus the cores of recently
+   started work and this lock's `cpu_cores` as a share of all cores, is at most
+   `max_cpu_percent`.
 
-Step 5 and 6 count recent work because the load average needs a minute to show a new build:
-without it, five builds would start at once on an idle Mac. When nothing of maitred's runs,
-a lock's own cost is left out, so one big job never waits forever on its own estimate.
+Step 5 and 6 count recent work because a new build takes a minute to reach its full use of
+memory and CPU: without it, five builds would start at once on an idle Mac. When nothing of
+maitred's runs, a lock's own memory cost is left out and the CPU is not checked, so one big
+job never waits forever on its own estimate or on other programs.
+
+maitred measures the CPU's busy time rather than the load average: on macOS the load average
+also counts threads waiting on disk, and it reads 7 per core while a third of the CPU is idle.
 
 A lock type the config doesn't list works too, with the limits of `[defaults]`
 (`allow_unlisted = false` turns that off).

@@ -7,6 +7,7 @@ use crate::config::{GroupTable, Lock};
 use crate::system::Load;
 
 const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+const PERCENT: f64 = 100.0;
 
 /// A lock someone holds, as admission sees it.
 pub struct Holding<'a> {
@@ -66,6 +67,7 @@ pub fn refusal(snapshot: &Snapshot, ticket: u64, name: &str, lock: &Lock) -> Opt
     queue_refusal(snapshot, ticket, name)
         .or_else(|| capacity_refusal(snapshot, name, lock))
         .or_else(|| group_refusal(snapshot, lock))
+        .or_else(|| starting_refusal(snapshot, name, lock))
         .or_else(|| priority_refusal(snapshot, ticket, lock))
         .or_else(|| pressure_refusal(snapshot, lock))
         .or_else(|| memory_refusal(snapshot, lock))
@@ -104,6 +106,16 @@ fn group_refusal(snapshot: &Snapshot, lock: &Lock) -> Option<Refusal> {
 }
 
 /// Lets work of a higher priority that waits for the Mac's load go first.
+/// Refuses while `starts_at_once` instances of this lock are still in their warmup: a
+/// simulator boot alone keeps several cores busy for a minute.
+fn starting_refusal(snapshot: &Snapshot, name: &str, lock: &Lock) -> Option<Refusal> {
+    let limit = lock.starts_at_once?;
+    let holdings = snapshot.holdings.iter();
+    let starting = holdings.filter(|h| h.lock == name && h.warming).count();
+    let full = starting as u32 >= limit;
+    full.then(|| Refusal::Capacity(format!("{starting} {name} still starting")))
+}
+
 fn priority_refusal(snapshot: &Snapshot, ticket: u64, lock: &Lock) -> Option<Refusal> {
     let mut others = snapshot.waiters.iter().filter(|w| w.ticket != ticket);
     let first = others.find(|w| w.blocked_by_load && w.priority > lock.priority)?;
@@ -144,24 +156,23 @@ fn memory_refusal(snapshot: &Snapshot, lock: &Lock) -> Option<Refusal> {
     Some(Refusal::Load(reason))
 }
 
-/// Refuses when this lock's expected cores would push the load per core past the limit,
-/// with the same exception as memory when nothing of maitred's runs.
+/// Refuses when the CPU, with the cores of work just started and of this lock, would be
+/// busier than the limit. A lone job always may go: one build at a time is never the
+/// trouble, and other programs must not keep everything waiting.
 fn cpu_refusal(snapshot: &Snapshot, lock: &Lock) -> Option<Refusal> {
-    let load = snapshot.load.load_average?;
+    if snapshot.holdings.is_empty() {
+        return None;
+    }
+    let busy = snapshot.load.cpu_busy_percent?;
     let (_, reserved_cores) = reserved(snapshot.holdings);
-    let cost = if snapshot.holdings.is_empty() {
-        0.0
-    } else {
-        lock.cpu_cores
-    };
-    let per_core = (load + reserved_cores + cost) / snapshot.load.cores;
-    if per_core <= lock.max_load_per_core {
+    let added = (reserved_cores + lock.cpu_cores) / snapshot.load.cores * PERCENT;
+    let would_be = busy + added;
+    if would_be <= lock.max_cpu_percent {
         return None;
     }
     let reason = format!(
-        "load would be {per_core:.1} per core (now {:.1}), the limit is {:.1}",
-        load / snapshot.load.cores,
-        lock.max_load_per_core,
+        "the CPU would be {would_be:.0}% busy (now {busy:.0}%), the limit is {:.0}%",
+        lock.max_cpu_percent,
     );
     Some(Refusal::Load(reason))
 }

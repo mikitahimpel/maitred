@@ -12,14 +12,17 @@ use crate::log::log;
 use crate::plugin;
 use crate::system;
 
+use super::persist;
 use super::release::{release_lease, stop_and_remove};
 use super::{HAND_OVER_TIMEOUT, Lease, REAP_INTERVAL, RECONCILE_INTERVAL, Shared};
 
 pub(super) fn spawn_reaper(shared: Arc<Shared>) {
     thread::spawn(move || {
         let mut last_reconcile: HashMap<String, Instant> = HashMap::new();
+        let mut last_saved = String::new();
         loop {
             thread::sleep(REAP_INTERVAL);
+            crate::cpu::sample();
             for (lease_id, why) in expired_leases(&shared) {
                 release_lease(&shared, lease_id, why);
             }
@@ -27,10 +30,23 @@ pub(super) fn spawn_reaper(shared: Arc<Shared>) {
                 stop_and_remove(&shared, &lease);
             }
             reconcile_due(&shared, &mut last_reconcile);
+            save_if_changed(&shared, &mut last_saved);
             // Waiters re-check on their own timer too; this wakes them after a release.
             shared.changed.notify_all();
         }
     });
+}
+
+/// Writes the held locks to disk when they changed since the last write.
+fn save_if_changed(shared: &Shared, last_saved: &mut String) {
+    let snapshot = persist::snapshot(&shared.lock());
+    if snapshot == *last_saved {
+        return;
+    }
+    match persist::save(&snapshot) {
+        Ok(()) => *last_saved = snapshot,
+        Err(error) => log!("{error:#}"),
+    }
 }
 
 /// Held locks whose owner exited or that sat unused past their type's limit.

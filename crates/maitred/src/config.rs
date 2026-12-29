@@ -59,11 +59,15 @@ pub struct Lock {
     pub capacity: u32,
     pub block_at: Pressure,
     pub min_free_memory_bytes: u64,
-    pub max_load_per_core: f64,
+    /// New work waits while more of the CPU than this, in percent, would be busy.
+    pub max_cpu_percent: f64,
     /// What one running instance is expected to take.
     pub memory_bytes: u64,
     pub cpu_cores: f64,
     pub warmup_seconds: u64,
+    /// At most this many instances may be in their warmup at once, such as one simulator
+    /// booting at a time.
+    pub starts_at_once: Option<u32>,
     pub priority: i32,
     pub idle_release_minutes: Option<u64>,
     pub group: Option<String>,

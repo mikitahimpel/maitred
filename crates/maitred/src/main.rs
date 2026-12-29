@@ -2,6 +2,7 @@ mod admission;
 mod claude_settings;
 mod client;
 mod config;
+mod cpu;
 mod daemon;
 mod hook;
 mod install;
@@ -236,12 +237,12 @@ fn print_load(status: &Status) {
         .available_memory_gb
         .map(|gb| format!("{gb:.1} GB"))
         .unwrap_or("?".into());
-    let load = status
-        .load_per_core
-        .map(|l| format!("{l:.2}"))
+    let busy = status
+        .cpu_busy_percent
+        .map(|percent| format!("{percent:.0}%"))
         .unwrap_or("?".into());
     println!("memory: pressure {pressure}, {free} available");
-    println!("cpu: load {load} per core");
+    println!("cpu: {busy} busy over the last 10 s");
     if status.reserved_memory_gb > 0.0 || status.reserved_cores > 0.0 {
         println!(
             "held for work just started: {:.1} GB, {:.1} cores",

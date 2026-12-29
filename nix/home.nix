@@ -38,6 +38,7 @@ in
         memory_gb = lib.mkDefault 3;
         cpu_cores = lib.mkDefault 1;
         warmup_seconds = lib.mkDefault 60;
+        starts_at_once = lib.mkDefault 1;
         priority = lib.mkDefault 1;
         idle_release_minutes = lib.mkDefault 45;
         group = lib.mkDefault "heavy";

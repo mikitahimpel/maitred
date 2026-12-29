@@ -18,6 +18,7 @@ use crate::paths;
 use crate::protocol::{Grant, Request, Response};
 
 mod acquire;
+mod persist;
 mod reaper;
 mod release;
 mod status;
@@ -38,6 +39,8 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 /// An instance kept for a waiting request is stopped after this long. The request may be
 /// held back by the Mac's load, and the running instance takes memory it waits for.
 const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(120);
+/// The CPU's busy share needs two samples this far apart before the first request comes in.
+const CPU_PRIMING: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Lease {
@@ -133,9 +136,12 @@ impl Shared {
 pub fn run(config: Config) -> Result<()> {
     let _lock = take_daemon_lock()?;
     let listener = bind_socket()?;
+    let state = persist::restore(&config);
+    crate::cpu::sample();
+    thread::sleep(CPU_PRIMING);
     let shared = Arc::new(Shared {
         config,
-        state: Mutex::default(),
+        state: Mutex::new(state),
         changed: Condvar::new(),
     });
     spawn_reaper(Arc::clone(&shared));

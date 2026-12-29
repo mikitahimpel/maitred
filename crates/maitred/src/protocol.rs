@@ -68,7 +68,8 @@ pub struct Grant {
 pub struct Status {
     pub pressure: Option<String>,
     pub available_memory_gb: Option<f64>,
-    pub load_per_core: Option<f64>,
+    #[serde(default)]
+    pub cpu_busy_percent: Option<f64>,
     /// Memory and cores held back for work that started too recently to show in the load.
     pub reserved_memory_gb: f64,
     pub reserved_cores: f64,
