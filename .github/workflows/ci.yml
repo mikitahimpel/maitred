@@ -35,7 +35,7 @@ jobs:
           test -L "$home/.local/bin/xcodebuild"
           grep -q "maitred hook" "$home/.claude/settings.json"
           # A busy runner must not make the trial run wait on the load limits.
-          printf '[defaults]\nblock_at = "critical"\nmax_load_per_core = 1000\n' > "$RUNNER_TEMP/ci.toml"
+          printf '[defaults]\nblock_at = "critical"\nmax_cpu_percent = 1000\n' > "$RUNNER_TEMP/ci.toml"
           MAITRED_CONFIG="$RUNNER_TEMP/ci.toml" "$home/.local/bin/maitred" run build -- true
           "$home/.local/bin/maitred" uninstall --purge
           test ! -e "$home/.local/bin/xcodebuild"

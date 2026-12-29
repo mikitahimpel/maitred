@@ -57,7 +57,8 @@ pub struct Load {
     pub pressure: Option<Pressure>,
     /// Memory the kernel counts as available: free, inactive and purgeable pages.
     pub available_bytes: Option<u64>,
-    pub load_average: Option<f64>,
+    /// The share of CPU time that was busy over the last few seconds, in percent.
+    pub cpu_busy_percent: Option<f64>,
     pub cores: f64,
 }
 
@@ -66,7 +67,7 @@ impl Load {
         Load {
             pressure: memory_pressure(),
             available_bytes: available_memory_bytes(),
-            load_average: load_average(),
+            cpu_busy_percent: crate::cpu::busy_percent(),
             cores: logical_cores(),
         }
     }
@@ -77,13 +78,6 @@ fn available_memory_bytes() -> Option<u64> {
     let total = sysctl_u64("hw.memsize")?;
     let percent = u64::from(free_memory_percent()?);
     Some(total / PERCENT * percent)
-}
-
-/// The 1-minute load average: threads running or waiting to run.
-fn load_average() -> Option<f64> {
-    let mut averages = [0f64; 3];
-    let filled = unsafe { libc::getloadavg(averages.as_mut_ptr(), 3) };
-    (filled >= 1).then_some(averages[0])
 }
 
 fn logical_cores() -> f64 {

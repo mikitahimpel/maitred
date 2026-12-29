@@ -8,10 +8,11 @@ fn lock(capacity: u32) -> Lock {
         capacity,
         block_at: Pressure::Warn,
         min_free_memory_bytes: 2 * GB,
-        max_load_per_core: 1.5,
+        max_cpu_percent: 85.0,
         memory_bytes: 6 * GB,
         cpu_cores: 4.0,
         warmup_seconds: 90,
+        starts_at_once: None,
         priority: 0,
         idle_release_minutes: None,
         group: None,
@@ -27,7 +28,7 @@ fn calm() -> Load {
     Load {
         pressure: Some(Pressure::Normal),
         available_bytes: Some(32 * GB),
-        load_average: Some(2.0),
+        cpu_busy_percent: Some(20.0),
         cores: 10.0,
     }
 }
@@ -100,21 +101,54 @@ fn work_still_warming_up_counts_against_memory() {
 }
 
 #[test]
-fn cores_count_against_the_load_limit() {
-    // 10 cores, load 8, one warming build of 4 cores, 4 more asked: 1.6 per core > 1.5.
+fn cores_count_against_the_cpu_limit() {
+    // 10 cores, 10% busy, one warming build of 4 cores, 4 more asked: 90% > 85%.
     let load = Load {
-        load_average: Some(8.0),
+        cpu_busy_percent: Some(10.0),
         ..calm()
     };
     let holdings = [holding("build", true)];
     assert!(decide(&holdings, &[], load, &lock(3)).unwrap().is_load());
+    let settled = [holding("build", false)];
+    assert_eq!(decide(&settled, &[], load, &lock(3)), None);
+}
+
+#[test]
+fn a_busy_cpu_holds_back_a_second_job_but_not_the_first() {
+    let load = Load {
+        cpu_busy_percent: Some(95.0),
+        ..calm()
+    };
+    assert_eq!(decide(&[], &[], load, &lock(3)), None);
+    let settled = [holding("build", false)];
+    assert!(decide(&settled, &[], load, &lock(3)).unwrap().is_load());
+}
+
+#[test]
+fn only_so_many_instances_start_at_once() {
+    let mut sim = lock(4);
+    sim.starts_at_once = Some(1);
+    let booting = [holding("build", true)];
+    let refusal = decide(&booting, &[], calm_for_many(), &sim).unwrap();
+    assert!(!refusal.is_load());
+    let booted = [holding("build", false)];
+    assert_eq!(decide(&booted, &[], calm_for_many(), &sim), None);
+}
+
+/// Enough memory and cores that only the rule under test can refuse.
+fn calm_for_many() -> Load {
+    Load {
+        available_bytes: Some(64 * GB),
+        cores: 64.0,
+        ..calm()
+    }
 }
 
 #[test]
 fn a_lone_job_is_not_refused_for_its_own_estimate() {
     let load = Load {
         available_bytes: Some(5 * GB),
-        load_average: Some(12.0),
+        cpu_busy_percent: Some(100.0),
         ..calm()
     };
     assert_eq!(decide(&[], &[], load, &lock(2)), None);

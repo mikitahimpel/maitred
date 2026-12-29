@@ -25,6 +25,11 @@ pub fn lock_path() -> PathBuf {
     state_dir().join("maitred.lock")
 }
 
+/// The locks held, so a restarted daemon knows which places are taken.
+pub fn leases_path() -> PathBuf {
+    state_dir().join("leases.json")
+}
+
 pub fn log_path() -> PathBuf {
     state_dir().join("maitred.log")
 }

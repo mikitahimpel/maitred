@@ -16,11 +16,11 @@ pub(super) const FALLBACK_CAPACITY: u32 = 2;
 pub(super) const FALLBACK_BLOCK_AT: Pressure = Pressure::Warn;
 /// Room for the user's own apps next to agents' work.
 pub(super) const FALLBACK_MIN_FREE_MEMORY_GB: f64 = 2.0;
-/// Above 1.5 runnable threads per core everything, the UI included, starts to lag.
-pub(super) const FALLBACK_MAX_LOAD_PER_CORE: f64 = 1.5;
+/// Leaves a few cores for the user's own apps and for agents' editors and dev servers.
+pub(super) const FALLBACK_MAX_CPU_PERCENT: f64 = 85.0;
 pub(super) const FALLBACK_MEMORY_GB: f64 = 1.0;
 pub(super) const FALLBACK_CPU_CORES: f64 = 1.0;
-/// The 1-minute load average needs about this long to show a new build.
+/// A build or a booting simulator takes about this long to reach its full use of the CPU.
 pub(super) const FALLBACK_WARMUP_SECONDS: u64 = 90;
 
 pub(super) const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -49,10 +49,11 @@ pub(super) struct Limits {
     capacity: Option<u32>,
     block_at: Option<Pressure>,
     min_free_memory_gb: Option<f64>,
-    max_load_per_core: Option<f64>,
+    max_cpu_percent: Option<f64>,
     memory_gb: Option<f64>,
     cpu_cores: Option<f64>,
     warmup_seconds: Option<u64>,
+    starts_at_once: Option<u32>,
     priority: Option<i32>,
     idle_release_minutes: Option<u64>,
 }
@@ -63,10 +64,11 @@ pub(super) struct LockTable {
     capacity: Option<u32>,
     block_at: Option<Pressure>,
     min_free_memory_gb: Option<f64>,
-    max_load_per_core: Option<f64>,
+    max_cpu_percent: Option<f64>,
     memory_gb: Option<f64>,
     cpu_cores: Option<f64>,
     warmup_seconds: Option<u64>,
+    starts_at_once: Option<u32>,
     priority: Option<i32>,
     idle_release_minutes: Option<u64>,
     group: Option<String>,
@@ -124,10 +126,11 @@ pub(super) fn split_table(table: LockTable, base: &Path) -> (Limits, LockExtras)
         capacity: table.capacity,
         block_at: table.block_at,
         min_free_memory_gb: table.min_free_memory_gb,
-        max_load_per_core: table.max_load_per_core,
+        max_cpu_percent: table.max_cpu_percent,
         memory_gb: table.memory_gb,
         cpu_cores: table.cpu_cores,
         warmup_seconds: table.warmup_seconds,
+        starts_at_once: table.starts_at_once,
         priority: table.priority,
         idle_release_minutes: table.idle_release_minutes,
     };
@@ -164,10 +167,10 @@ pub(super) fn resolve(defaults: &Limits, own: &Limits, extras: LockExtras) -> Lo
             .or(defaults.block_at)
             .unwrap_or(FALLBACK_BLOCK_AT),
         min_free_memory_bytes: gigabytes_to_bytes(min_free_gb),
-        max_load_per_core: pick(
-            own.max_load_per_core,
-            defaults.max_load_per_core,
-            FALLBACK_MAX_LOAD_PER_CORE,
+        max_cpu_percent: pick(
+            own.max_cpu_percent,
+            defaults.max_cpu_percent,
+            FALLBACK_MAX_CPU_PERCENT,
         ),
         memory_bytes: gigabytes_to_bytes(memory_gb),
         cpu_cores: pick(own.cpu_cores, defaults.cpu_cores, FALLBACK_CPU_CORES),
@@ -175,6 +178,7 @@ pub(super) fn resolve(defaults: &Limits, own: &Limits, extras: LockExtras) -> Lo
             .warmup_seconds
             .or(defaults.warmup_seconds)
             .unwrap_or(FALLBACK_WARMUP_SECONDS),
+        starts_at_once: own.starts_at_once.or(defaults.starts_at_once),
         priority: own.priority.or(defaults.priority).unwrap_or(0),
         idle_release_minutes: own.idle_release_minutes.or(defaults.idle_release_minutes),
         group: extras.group,
@@ -201,6 +205,9 @@ pub(super) fn validate(config: &Config) -> Result<()> {
     for (name, lock) in &config.locks {
         if lock.capacity == 0 {
             bail!("lock {name}: capacity must be at least 1");
+        }
+        if lock.starts_at_once == Some(0) {
+            bail!("lock {name}: starts_at_once must be at least 1");
         }
         if lock.reconcile && lock.plugin.is_none() {
             bail!("lock {name}: reconcile needs a plugin");

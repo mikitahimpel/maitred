@@ -13,7 +13,7 @@ pub(super) fn status(shared: &Shared) -> Status {
     Status {
         pressure: load.pressure.map(|pressure| pressure.name().to_string()),
         available_memory_gb: load.available_bytes.map(admission::gigabytes),
-        load_per_core: load.load_average.map(|average| average / load.cores),
+        cpu_busy_percent: load.cpu_busy_percent,
         reserved_memory_gb: admission::gigabytes(reserved_bytes),
         reserved_cores,
         locks: lock_statuses(shared, &state),

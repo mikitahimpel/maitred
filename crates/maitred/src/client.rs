@@ -20,6 +20,9 @@ use crate::system;
 /// A daemon started on demand binds its socket in milliseconds; a swapping Mac needs longer.
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
+/// A daemon that goes away while a request waits (launchd restarts it after a config change)
+/// is asked again this many times before giving up.
+const MAX_RECONNECTS: u32 = 5;
 
 pub fn connect() -> Result<UnixStream> {
     let socket = paths::socket_path();
@@ -82,16 +85,46 @@ pub fn call(request: &Request) -> Result<Response> {
 }
 
 /// Waits for a slot, telling the user why it waits. The returned stream keeps a
-/// connection-bound lease alive until it is dropped.
-pub fn acquire(mut stream: UnixStream, request: AcquireRequest) -> Result<(Grant, UnixStream)> {
+/// connection-bound lease alive until it is dropped. If the daemon goes away first, the
+/// request waits again with the next one, so a restart doesn't let everyone start at once.
+pub fn acquire(stream: UnixStream, request: AcquireRequest) -> Result<(Grant, UnixStream)> {
+    let mut stream = stream;
+    let mut reconnects = 0;
+    loop {
+        if let Some(granted) = wait_for_grant(stream, &request)? {
+            return Ok(granted);
+        }
+        reconnects += 1;
+        if reconnects > MAX_RECONNECTS {
+            bail!("the daemon kept closing the connection");
+        }
+        eprintln!(
+            "maitred: the daemon restarted; waiting for {} again",
+            request.lock
+        );
+        stream = connect()?;
+    }
+}
+
+/// The grant, or `None` when the daemon closed the connection before giving one.
+fn wait_for_grant(
+    mut stream: UnixStream,
+    request: &AcquireRequest,
+) -> Result<Option<(Grant, UnixStream)>> {
     send(&mut stream, &Request::Acquire(request.clone()))?;
     let mut reader = BufReader::new(stream);
     loop {
-        match read_response(&mut reader)? {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line);
+        if matches!(read, Ok(0) | Err(_)) {
+            return Ok(None);
+        }
+        let response = serde_json::from_str(&line).context("reading the daemon's answer")?;
+        match response {
             Response::Waiting { reason } => {
                 eprintln!("maitred: waiting for {}: {reason}", request.lock);
             }
-            Response::Granted { grant } => return Ok((grant, reader.into_inner())),
+            Response::Granted { grant } => return Ok(Some((grant, reader.into_inner()))),
             Response::Error { message } => bail!(message),
             other => bail!("unexpected answer: {other:?}"),
         }
